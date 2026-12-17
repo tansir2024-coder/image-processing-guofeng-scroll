@@ -79,32 +79,59 @@ def main() -> None:
             page.screenshot(path=str(OUT_DIR / "03_qianli_exploded_3d.png"))
             print("Saved 03_qianli_exploded_3d.png")
 
-            # 4. Split-Screen Depth Method Comparison: M1 ViT (Left) vs M2 DepthPro (Right) in Ink Depth!
+            # 4. Split-Screen: M1 ViT (Left) vs v4 Composed Optimal Fusion (Right) in Ink Depth!
             page.evaluate("""() => {
                 const eng = window.__guofengEngine;
                 eng.setExplode(0.0);
                 eng.panToNormalized(0.56, 0.50);
                 eng.setCameraTarget({ yaw: 0.0, pitch: 0.0, zoom: 1.55 });
                 eng.setLeftConfig({ group: 'ours', viewMode: 2, depthSource: 1 });
-                eng.setRightConfig({ group: 'ours', viewMode: 2, depthSource: 2 });
+                eng.setRightConfig({ group: 'ours', viewMode: 2, depthSource: 0 });
                 eng.setSplitX(0.5);
                 eng.setSplitEnabled(true);
             }""")
             page.wait_for_timeout(1400)
-            page.screenshot(path=str(OUT_DIR / "04_compare_m1_vit_vs_m2_depthpro.png"))
-            print("Saved 04_compare_m1_vit_vs_m2_depthpro.png")
+            page.screenshot(path=str(OUT_DIR / "04_compare_m1_vit_vs_v4_composed.png"))
+            print("Saved 04_compare_m1_vit_vs_v4_composed.png")
 
-            # 4b. Split-Screen: M2 DepthPro (Left) vs M3 SAM Semantic (Right) in Ink Depth!
+            # 4b. CLPD 14-Class Semantic Parsing Overlay (Split: Original Left vs CLPD Semantic Right!)
             page.evaluate("""() => {
                 const eng = window.__guofengEngine;
-                eng.setLeftConfig({ group: 'ours', viewMode: 2, depthSource: 2 });
-                eng.setRightConfig({ group: 'ours', viewMode: 2, depthSource: 3 });
-                eng.setSplitX(0.5);
+                eng.setLeftConfig({ group: 'ours', viewMode: 1, depthSource: 0 });
+                eng.setRightConfig({ group: 'ours', viewMode: 5, depthSource: 0 });
+                eng.setSplitX(0.42);
                 eng.setSplitEnabled(true);
             }""")
-            page.wait_for_timeout(800)
-            page.screenshot(path=str(OUT_DIR / "04b_compare_m2_depthpro_vs_m3_sam.png"))
-            print("Saved 04b_compare_m2_depthpro_vs_m3_sam.png")
+            page.wait_for_timeout(900)
+            page.screenshot(path=str(OUT_DIR / "04b_clpd_semantic_overlay.png"))
+            print("Saved 04b_clpd_semantic_overlay.png")
+
+            # 4c. Switch to Teammate's benchmark painting: 沈周《亭柳图》 + 3D + Split Compare!
+            page.evaluate("() => window.__guofengEngine.setSplitEnabled(false)")
+            if page.locator("#scene-select option[value='shenzhou_pavilion']").count() > 0:
+                page.select_option("#scene-select", "shenzhou_pavilion")
+                page.wait_for_timeout(3200)
+                page.evaluate("""() => {
+                    const eng = window.__guofengEngine;
+                    eng.setCameraTarget({ yaw: 0.24, pitch: 0.06, zoom: 1.18 });
+                }""")
+                page.wait_for_timeout(1600)
+                page.screenshot(path=str(OUT_DIR / "04c_shenzhou_pavilion_3d.png"))
+                print("Saved 04c_shenzhou_pavilion_3d.png")
+
+                # Split: ViT vs Composed Optimal on 亭柳图
+                page.evaluate("""() => {
+                    const eng = window.__guofengEngine;
+                    eng.setCameraTarget({ yaw: 0.0, pitch: 0.0, zoom: 1.05 });
+                    eng.setLeftConfig({ group: 'ours', viewMode: 2, depthSource: 1 });
+                    eng.setRightConfig({ group: 'ours', viewMode: 2, depthSource: 0 });
+                    eng.setSplitX(0.5);
+                    eng.setSplitEnabled(true);
+                }""")
+                page.wait_for_timeout(1200)
+                page.screenshot(path=str(OUT_DIR / "04d_shenzhou_vit_vs_composed.png"))
+                print("Saved 04d_shenzhou_vit_vs_composed.png")
+                page.evaluate("() => window.__guofengEngine.setSplitEnabled(false)")
 
             # 5. Switch to 溪山行旅图 (Tall monumental scroll) + angled parallax view
             page.evaluate("() => window.__guofengEngine.setSplitEnabled(false)")

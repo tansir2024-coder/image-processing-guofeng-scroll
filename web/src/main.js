@@ -131,12 +131,35 @@ minimapTrack.addEventListener("pointermove", (e) => {
 minimapTrack.addEventListener("pointerup", () => (scrubbingMap = false));
 
 // ---- Helper Labels ----
-const MODE_NAMES = ["3D 立体", "原画平面", "水墨深度", "伪彩深度", "补全高亮"];
-const DSRC_NAMES = ["烘焙融合", "法1·ViT", "法2·DepthPro", "法3·SAM语义", "三法实时融合"];
+const MODE_NAMES = ["3D 立体", "原画平面", "水墨深度", "伪彩深度", "补全高亮", "CLPD 14类语义"];
+const DSRC_NAMES = ["当前叠加组合", "基底1·ViT", "基底2·DepthPro", "基底3·SAM语义", "基底4·域桥接", "四基底GPU直融"];
 const GROUP_NAMES = {
   ours: "完整方案",
   traditional: "对照B·传统修补",
   baseline: "对照A·单层无补全",
+};
+
+const COMPOSE_PRESETS = {
+  optimal_fusion: {
+    weights: { m1_vit: 0.35, m2_depthpro: 0.10, m3_semantic: 0.35, m4_domain_bridge: 0.20 },
+    modifiers: ["clpd_sky_water", "clpd_tree_anchor", "clpd_arch_boost", "tm_void_prior", "tm_contact_order", "sanyuan_guided"],
+  },
+  teammate_classic: {
+    weights: { m1_vit: 1.0, m2_depthpro: 0.0, m3_semantic: 0.0, m4_domain_bridge: 0.0 },
+    modifiers: ["tm_void_prior", "tm_ink_prior", "tm_contact_order"],
+  },
+  ours_semantic_v3: {
+    weights: { m1_vit: 0.30, m2_depthpro: 0.15, m3_semantic: 0.55, m4_domain_bridge: 0.0 },
+    modifiers: ["sanyuan_guided"],
+  },
+  academic_clpd_bridge: {
+    weights: { m1_vit: 0.45, m2_depthpro: 0.0, m3_semantic: 0.15, m4_domain_bridge: 0.40 },
+    modifiers: ["clpd_sky_water", "clpd_tree_anchor", "clpd_arch_boost", "sanyuan_guided"],
+  },
+  raw_baseline: {
+    weights: { m1_vit: 1.0, m2_depthpro: 0.0, m3_semantic: 0.0, m4_domain_bridge: 0.0 },
+    modifiers: [],
+  },
 };
 
 function updateSplitLabels() {
@@ -247,6 +270,7 @@ async function activateScene(manifest, withCurtain = false) {
     const mods = manifest.models || {};
     $("t-metrics").textContent =
       `原图: ${manifest.width}×${manifest.height} | 分区: ${m.zoneCount || 1} | 深度: ${mods.depth || "-"} | 补全: ${mods.inpaint || "-"} | 峰值显存: ${m.peakVramMB ?? "-"}MB`;
+    syncComposableUIFromManifest(manifest);
     $("loading-mask").classList.add("hidden");
     if (withCurtain) playScrollCurtain(manifest.title.split("·")[0].trim());
   } catch (err) {
@@ -302,7 +326,7 @@ function parsePresetVal(val) {
   };
 }
 
-// ---- 3-Method Depth Switching & Real-Time GPU Weight Fusion ----
+// ---- Composable / Stackable Function Workbench (Ours + Teammate + CLPD + DomainBridge) ----
 function setDepthSourceUI(dsrc) {
   engine.setDepthSource(dsrc);
   document.querySelectorAll("#depth-method-btns button").forEach((b) => {
@@ -316,18 +340,122 @@ $("depth-method-btns").addEventListener("click", (e) => {
   setDepthSourceUI(parseInt(btn.dataset.dsrc, 10));
 });
 
-function syncFusionSliders() {
-  const w1 = parseFloat($("rng-w1").value);
-  const w2 = parseFloat($("rng-w2").value);
-  const w3 = parseFloat($("rng-w3").value);
-  const s = Math.max(1e-4, w1 + w2 + w3);
-  $("val-w1").textContent = `${Math.round((w1 / s) * 100)}%`;
-  $("val-w2").textContent = `${Math.round((w2 / s) * 100)}%`;
-  $("val-w3").textContent = `${Math.round((w3 / s) * 100)}%`;
-  engine.setFusionWeights(w1, w2, w3);
-  setDepthSourceUI(4); // Switch live to GPU weighted fusion!
+function readBaseWeights() {
+  return {
+    m1_vit: parseFloat($("rng-w1").value),
+    m2_depthpro: parseFloat($("rng-w2").value),
+    m3_semantic: parseFloat($("rng-w3").value),
+    m4_domain_bridge: parseFloat($("rng-w4").value),
+  };
 }
-["rng-w1", "rng-w2", "rng-w3"].forEach((id) => $(id).addEventListener("input", syncFusionSliders));
+
+function readEnabledModifiers() {
+  return Array.from(document.querySelectorAll(".chk-mod"))
+    .filter((el) => el.checked)
+    .map((el) => el.dataset.mod);
+}
+
+function syncFusionSliders(switchToLiveGpu = true) {
+  const w = readBaseWeights();
+  const s = Math.max(1e-4, w.m1_vit + w.m2_depthpro + w.m3_semantic + w.m4_domain_bridge);
+  $("val-w1").textContent = `${Math.round((w.m1_vit / s) * 100)}%`;
+  $("val-w2").textContent = `${Math.round((w.m2_depthpro / s) * 100)}%`;
+  $("val-w3").textContent = `${Math.round((w.m3_semantic / s) * 100)}%`;
+  $("val-w4").textContent = `${Math.round((w.m4_domain_bridge / s) * 100)}%`;
+  engine.setFusionWeights(w.m1_vit, w.m2_depthpro, w.m3_semantic, w.m4_domain_bridge);
+  if (switchToLiveGpu) {
+    setDepthSourceUI(5); // 165FPS live GPU 4-estimator preview!
+  }
+}
+
+function applyPresetToControls(presetKey, autoRun = false) {
+  const p = COMPOSE_PRESETS[presetKey];
+  if (!p) return;
+  $("rng-w1").value = p.weights.m1_vit;
+  $("rng-w2").value = p.weights.m2_depthpro;
+  $("rng-w3").value = p.weights.m3_semantic;
+  $("rng-w4").value = p.weights.m4_domain_bridge;
+  syncFusionSliders(false);
+  const modSet = new Set(p.modifiers);
+  document.querySelectorAll(".chk-mod").forEach((el) => {
+    el.checked = modSet.has(el.dataset.mod);
+  });
+  if (autoRun) runComposableDepth(false, presetKey);
+}
+
+function syncComposableUIFromManifest(manifest) {
+  const ac = manifest?.activeComposition;
+  if (!ac) {
+    applyPresetToControls("optimal_fusion", false);
+    return;
+  }
+  const w = ac.weights || COMPOSE_PRESETS.optimal_fusion.weights;
+  $("rng-w1").value = w.m1_vit ?? 0.35;
+  $("rng-w2").value = w.m2_depthpro ?? 0.10;
+  $("rng-w3").value = w.m3_semantic ?? 0.35;
+  $("rng-w4").value = w.m4_domain_bridge ?? 0.20;
+  syncFusionSliders(false);
+  const modSet = new Set(ac.modifiers || []);
+  document.querySelectorAll(".chk-mod").forEach((el) => {
+    el.checked = modSet.has(el.dataset.mod);
+  });
+  if (ac.preset && COMPOSE_PRESETS[ac.preset]) {
+    $("sel-compose-preset").value = ac.preset;
+  }
+  $("compose-badge").textContent = `${modSet.size} 函数激活`;
+}
+
+async function runComposableDepth(rebuildLayers = false, presetKey = "custom") {
+  if (!currentManifest) return;
+  const badge = $("compose-badge");
+  const statusEl = $("compose-status");
+  const btnApply = $("btn-compose-apply");
+  const btnBake = $("btn-compose-bake");
+  const weights = readBaseWeights();
+  const modifiers = readEnabledModifiers();
+
+  badge.textContent = rebuildLayers ? "烘焙5层中..." : "叠加计算中...";
+  badge.classList.add("busy");
+  btnApply.disabled = true;
+  btnBake.disabled = true;
+  statusEl.textContent = rebuildLayers
+    ? `正在用 ${modifiers.length} 个叠加函数重算深度并 LaMa 烘焙 5 层立体模型...`
+    : `正在实时叠加 ${modifiers.length} 个函数（${modifiers.join(" → ") || "原始基底"}）...`;
+
+  try {
+    const res = await fetch(`/api/scenes/${currentManifest.id}/compose-depth`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        preset: presetKey,
+        weights,
+        modifiers,
+        scribbles: scribblePoints,
+        rebuildLayers,
+      }),
+    });
+    if (!res.ok) throw new Error(await res.text());
+    const data = await res.json();
+    await engine.reloadBakedDepthTextures(rebuildLayers);
+    setDepthSourceUI(0); // Show newly composed depth immediately!
+    badge.textContent = `${modifiers.length} 函数 · ${Math.round(data.elapsedMs)}ms`;
+    statusEl.textContent = rebuildLayers
+      ? `✅ 5层立体模型已用当前组合重新烘焙 (${(data.elapsedMs / 1000).toFixed(1)}s，更新 ${data.zoneCount} 分区)！`
+      : `✅ 实时叠加完成 (${Math.round(data.elapsedMs)}ms)！开启下方「左右卷帘对照」可与任意单法同屏对比`;
+  } catch (err) {
+    badge.textContent = "失败";
+    statusEl.textContent = `叠加计算失败: ${err.message}`;
+  } finally {
+    badge.classList.remove("busy");
+    btnApply.disabled = false;
+    btnBake.disabled = false;
+  }
+}
+
+["rng-w1", "rng-w2", "rng-w3", "rng-w4"].forEach((id) => $(id).addEventListener("input", () => syncFusionSliders(true)));
+$("sel-compose-preset").addEventListener("change", (e) => applyPresetToControls(e.target.value, true));
+$("btn-compose-apply").addEventListener("click", () => runComposableDepth(false, "custom"));
+$("btn-compose-bake").addEventListener("click", () => runComposableDepth(true, "custom"));
 
 // ---- Route 3b: Interactive Sparse Scribble Depth Brush ----
 const scribbleCanvas = $("scribble-canvas");

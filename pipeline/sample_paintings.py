@@ -40,6 +40,14 @@ SAMPLE_SPECS: List[Dict] = [
         "style": "ink-wash",
         "url": "https://upload.wikimedia.org/wikipedia/commons/d/d8/Guo_Xi_-_Early_Spring%2C_upscaled%2C_color-corrected.jpg",
     },
+    {
+        "id": "shenzhou_pavilion",
+        "filename": "shenzhou_pavilion_uhd.jpg",
+        "title": "亭柳图 · 湖亭垂柳对照（队友联合）",
+        "subtitle": "明 · 沈周（3840×2531 水墨留白湖景｜含队友 guhua-stereo 联合对照）",
+        "style": "ink-wash",
+        "url": "https://raw.githubusercontent.com/tpuyoung123/guhua-stereo-viewer/main/assets/raw/shenzhou_pavilion.jpg",
+    },
 ]
 
 

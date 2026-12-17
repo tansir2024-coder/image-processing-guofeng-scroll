@@ -9,23 +9,44 @@
 针对《千里江山图》（`7496×1600`）等超长极高清古画及中国山水画特有的**散点透视 / 三远法**，采用「**滑窗多尺度深度对齐 + 自动重叠分区预处理 + Three.js 视口流式加载（Partitioned Streaming）**」架构：
 
 ```text
-极高清古画输入（内置 3 幅博物馆公版真迹 / 支持自定义上传）
+极高清古画输入（内置 4 幅博物馆公版真迹：千里江山图 / 溪山行旅图 / 早春图 / 沈周·亭柳图，支持自定义上传）
    │
-   ├─[1] 三法解耦深度估计（pipeline/depth_methods/ 独立函数模块）
-   │    ├─ 方法1 estimate_depth_vit_patchfusion() : Depth-Anything-V2-Large 宏观+560px细尺度融合
-   │    ├─ 方法2 estimate_depth_depthpro()        : Apple Depth Pro 1536px 高频锐边范式（路线一）
-   │    ├─ 方法3 estimate_depth_semantic_sam()    : SAM 语义实例分割对象级层次精修（路线三）
-   │    └─ 融合  fuse_depth_methods()             : 多频加权融合 + 网页端 165FPS 实时权重调节 & 稀疏笔刷传播
-   ├─[2] 国画散点透视优化 ─ 填洞古绢天空锁层 + 中远景非线性动态范围拉伸 + 小半径墨线精细引导滤波
+   ├─[1] 四基底解耦深度估计（pipeline/depth_methods/ 独立函数模块，权重可自由调节或归零）
+   │    ├─ 基底1 estimate_depth_vit_patchfusion() : Depth-Anything-V2-Large 宏观+560px细尺度 PatchFusion
+   │    ├─ 基底2 estimate_depth_depthpro()        : Apple Depth Pro 1536px 高频锐边范式
+   │    ├─ 基底3 estimate_depth_semantic_sam()    : SAM ViT-B 语义实例分割对象级层次精修
+   │    └─ 基底4 estimate_depth_domain_bridge()   : ControlNet-Lineart + SD 1.5 古画→写实域桥接估深 (arXiv:2403.03408)
+   │
+   ├─[2] 7 个可自由开关/叠加的函数后处理工坊（composable.py，支持网页实时勾选组合与一键烘焙）
+   │    ├─ [微调模型] clpd_sky_water    : 故宫 CLPD 微调 SegFormer-B5 区分天空留白、云雾与水面透视斜坡
+   │    ├─ [微调模型] clpd_tree_anchor  : 按树木根部触地深度向上锚定树冠，解决前景树粘连远山痛点
+   │    ├─ [微调模型] clpd_arch_boost   : 远景房屋/亭台/长桥/扁舟/人物实例内聚与微深度凸显
+   │    ├─ [队友融合] tm_void_prior     : 融入队友 guhua-stereo-viewer VoidPrior 平坦留白/云雾置信度压远
+   │    ├─ [队友融合] tm_ink_prior      : 融入队友 guhua-stereo-viewer InkPrior v2（明度/色度门控/DoG笔触/三远）
+   │    ├─ [队友融合] tm_contact_order  : 融入队友 guhua-stereo-viewer SLIC Lab合并 + 98%分位触地点单调定序
+   │    └─ [我方模块] sanyuan_guided    : 三远纵向先验 + 中远景动态拉伸 + 墨线引导滤波 + 稀疏笔刷传播
+   │
    ├─[3] 5层分区与双掩码 ─ 重叠分区切片 + 区域吸附 5 层切分 + 打包「补全/锐利剪影/轮廓描边」RGB 掩码
    ├─[4] 遮挡联合补全 ──── LaMa（背景色彩 + 深度联合补全，扩展 64px 边界支持大角度）
    │                      ├─ 对照组 A（Baseline）：单层连续深度网格（无分层、无补全）
    │                      └─ 对照组 B（传统方法）：分层 + OpenCV Telea / Navier-Stokes 修补
    └─[5] 分区超清细节 ──── 原生极高清细节保留 / Real-ESRGAN x2plus 超分 + 笔墨高频细节 + 宣纸肌理
            │
-           ▼ 导出 v3 分区资产包（含 m1/m2/m3 三法独立深度 + 融合深度 + 5层分区与超清贴图）
-   Three.js 视口流式渲染引擎（三法实时卷帘对比 / 权重融合滑块 / 稀疏笔刷交互微调 · 165 FPS）
+           ▼ 导出 v4 可叠加分区资产包（含 m1..m4 独立深度 + CLPD 14类语义图 + SLIC 区域 + 5层超清贴图）
+   Three.js 视口流式渲染引擎（可叠加算法工坊 / 5套预设一键切换 / CLPD语义视图 / 左右卷帘实时对照 · 130+ FPS）
 ```
+
+### 队友方案深度融合说明（`tpuyoung123/guhua-stereo-viewer`）
+本项目已将队友仓库 [`guhua-stereo-viewer`](https://github.com/tpuyoung123/guhua-stereo-viewer) 的全部核心手工算法解耦重构至 [teammate_modules.py](pipeline/depth_methods/teammate_modules.py)，并纳入统一的可叠加函数注册表（[composable.py](pipeline/depth_methods/composable.py)）：
+- **`InkPrior v2`**（明度 + 自适应色度门控 + DoG/Sobel 笔触密度 + 三远纵向幂次 + 置信度加权自适应融合）
+- **`VoidPrior`**（低笔触平坦区留白/云雾/水纹软掩码压远，并与我方 CLPD 水面语义协同防误压）
+- **`SLIC Lab-Merge + 触地点定序`**（内置零外部依赖纯 NumPy 向量化 SLIC，按 98% 分位底边触地行与触地深度中位数单调重定序，保留层内起伏残差）
+- **网页端一键对比**：提供 `融合最优配置` / `队友经典管线` / `我方 v3 多模语义流` / `前沿语义+域桥接流` / `原始 DAV2 基线` 五套预设，且所有函数开关均可单独勾选/取消并在 `<1s~10s` 内实时热更新深度与 3D 效果，也可一键重新烘焙 5 层 LaMa 立体模型。
+
+### 故宫 CLPD 14 类山水语义分割微调结果（SegFormer-B5）
+基于 **SegFormer-B5 (ADE20K 640×640, 84.7M)** 底座，在故宫博物院 **CLPD 数据集**（`Rane7/CLP_dataset`，2,000 训练 / 207 验证，覆盖宋元明清 14 类山水要素）上采用差分学习率（`backbone 8e-5 / head 5e-4`）+ 类别均衡交叉熵 + Multi-Class Soft Dice Loss 于本地 RTX 4060 FP16 微调 12 轮（[train_clpd_segformer.py](scripts/train_clpd_segformer.py)）：
+- **最佳验证集指标（Epoch 7）**：**15 类整体 mIoU = `42.88%`**，**像素准确率 = `70.02%`**
+- **核心痛点要素 IoU**：树木 `70.93%` ｜ 水面 `68.62%` ｜ 山体 `64.11%` ｜ 房屋亭台 `53.56%` ｜ 天空 `52.63%` ｜ 走兽 `48.64%` ｜ 飞禽 `42.97%` ｜ 云雾 `41.73%` ｜ 长桥 `29.03%` ｜ 人物 `28.16%` ｜ 舟楫 `27.26%` ｜ 近石 `26.79%` ｜ 瀑布 `25.33%`
 
 ---
 
@@ -90,14 +111,16 @@ python scripts/build_samples.py
 
 ## 4. 实测性能与内置名画真迹（RTX 4060 Laptop 8GB + CUDA 12.8）
 
-| 内置极高清公版真迹 | 原始分辨率 | 布局、分区与双尺度深度 | 预处理耗时 | 峰值显存 |
+| 内置极高清公版真迹 | 原始分辨率 | 布局与 v4 可叠加管线 | 预处理总耗时 | 峰值显存 |
 | :--- | :--- | :--- | :--- | :--- |
-| **《千里江山图 · 长桥青绿长卷》**（王希孟） | `7496 × 1600` | 4 分区 · 5 层 · Large PatchFusion (6+42) | 68.8 s | **2458 MB** |
-| **《溪山行旅图 · 高远水墨巨轴》**（范宽） | `2809 × 5633` | 2 分区 · 5 层 · Large PatchFusion (3+18) | 38.5 s | **2688 MB** |
-| **《早春图 · 三远烟壑云林》**（郭熙） | `4272 × 6240` | 1 分区 · 5 层 · Large PatchFusion (1+8) | 28.2 s | **2492 MB** |
+| **《千里江山图 · 长桥青绿长卷》**（王希孟） | `7496 × 1600` | 4 分区 · 5 层 · 4基底 + CLPD-B5 + 队友融合 | ~225 s | **3834 MB** |
+| **《溪山行旅图 · 高远水墨巨轴》**（范宽） | `2809 × 5633` | 2 分区 · 5 层 · 4基底 + CLPD-B5 + 队友融合 | ~140 s | **3907 MB** |
+| **《早春图 · 三远烟壑云林》**（郭熙） | `4272 × 6240` | 1 分区 · 5 层 · 4基底 + CLPD-B5 + 队友融合 | ~95 s | **3763 MB** |
+| **《亭柳图 · 湖亭垂柳对照》**（沈周 · 队友联合） | `3840 × 2531` | 1 分区 · 5 层 · 4基底 + CLPD-B5 + 队友融合 | **91.0 s** | **3763 MB** |
 
+- **网页实时叠加重算（`/api/scenes/{id}/compose-depth`）**：单分区 **< 1.5 s**，4 分区超长卷 ~9.8 s，无需重载页面即刻更新深度与 3D 效果
 - **局部 ROI 4060 实时超分**：热推理 **~0.54 s**
-- **前端 WebGL 实时渲染与录屏**：Edge / Chrome 实测 **165 FPS**，零报错、零接缝、无闪烁
+- **前端 WebGL 实时渲染与录屏**：Edge / Chrome 实测 **130+ FPS**，零报错、零接缝、无闪烁
 
 ---
 

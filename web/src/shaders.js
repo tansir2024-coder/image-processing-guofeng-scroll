@@ -8,11 +8,14 @@
 
 export const LAYER_VERTEX_SHADER = /* glsl */ `
 uniform sampler2D uDepthTex;
+uniform sampler2D uComposedDepthTex;
 uniform sampler2D uDepthM1Tex;
 uniform sampler2D uDepthM2Tex;
 uniform sampler2D uDepthM3Tex;
-uniform int uDepthSource;      // 0=BakedLayer, 1=M1_ViT, 2=M2_DepthPro, 3=M3_SAM, 4=LiveFusion
-uniform vec3 uFusionWeights;   // (w1, w2, w3)
+uniform sampler2D uDepthM4Tex;
+uniform int uDepthSource;      // 0=ComposedActive, 1=M1_ViT, 2=M2_DepthPro, 3=M3_SAM, 4=M4_DomainBridge, 5=Live4WeightGPU
+uniform float uUseComposed3D;  // 1.0 when previewing newly stacked depth before 5-layer re-bake
+uniform vec4 uFusionWeights;   // (w1, w2, w3, w4)
 
 uniform float uDepthScale;
 uniform float uReliefProgress;
@@ -27,15 +30,21 @@ varying float vWorldZ;
 varying vec4 vClipPos;
 
 float evalDepth(vec2 uv) {
-  if (uDepthSource == 0) return texture2D(uDepthTex, uv).r;
+  if (uDepthSource == 0) {
+    return (uIsBaseline > 0.5 || uUseComposed3D > 0.5)
+      ? texture2D(uComposedDepthTex, uv).r
+      : texture2D(uDepthTex, uv).r;
+  }
   if (uDepthSource == 1) return texture2D(uDepthM1Tex, uv).r;
   if (uDepthSource == 2) return texture2D(uDepthM2Tex, uv).r;
   if (uDepthSource == 3) return texture2D(uDepthM3Tex, uv).r;
+  if (uDepthSource == 4) return texture2D(uDepthM4Tex, uv).r;
   float d1 = texture2D(uDepthM1Tex, uv).r;
   float d2 = texture2D(uDepthM2Tex, uv).r;
   float d3 = texture2D(uDepthM3Tex, uv).r;
-  float ws = max(uFusionWeights.x + uFusionWeights.y + uFusionWeights.z, 1e-4);
-  return (uFusionWeights.x * d1 + uFusionWeights.y * d2 + uFusionWeights.z * d3) / ws;
+  float d4 = texture2D(uDepthM4Tex, uv).r;
+  float ws = max(uFusionWeights.x + uFusionWeights.y + uFusionWeights.z + uFusionWeights.w, 1e-4);
+  return (uFusionWeights.x * d1 + uFusionWeights.y * d2 + uFusionWeights.z * d3 + uFusionWeights.w * d4) / ws;
 }
 
 void main() {
@@ -65,20 +74,24 @@ uniform sampler2D uSrTex;
 uniform sampler2D uDetailHfTex;
 uniform sampler2D uPaperGrainTex;
 uniform sampler2D uDepthTex;
+uniform sampler2D uComposedDepthTex;
 uniform sampler2D uDepthM1Tex;
 uniform sampler2D uDepthM2Tex;
 uniform sampler2D uDepthM3Tex;
+uniform sampler2D uDepthM4Tex;
+uniform sampler2D uClpdSemTex;
 uniform sampler2D uNormalTex;
 uniform sampler2D uWaterMaskTex;
 uniform sampler2D uSynthMaskTex;
 
-uniform int uDepthSource;      // 0=BakedLayer, 1=M1_ViT, 2=M2_DepthPro, 3=M3_SAM, 4=LiveFusion
-uniform vec3 uFusionWeights;
+uniform int uDepthSource;      // 0=ComposedActive, 1=M1_ViT, 2=M2_DepthPro, 3=M3_SAM, 4=M4_DomainBridge, 5=Live4WeightGPU
+uniform float uUseComposed3D;
+uniform vec4 uFusionWeights;
 
 uniform vec4 uZoneFade;
 uniform float uTime;
 uniform float uExplodeOffset;
-uniform int uViewMode;         // 0=3D, 1=Original, 2=InkDepth, 3=ColorDepth, 4=SynthHighlight
+uniform int uViewMode;         // 0=3D, 1=Original, 2=InkDepth, 3=ColorDepth, 4=SynthHighlight, 5=CLPD_Semantic
 uniform float uIsBaseline;
 uniform float uIsBackground;
 uniform float uEnableSrBoost;
@@ -117,15 +130,21 @@ float noise2(vec2 p) {
 }
 
 float evalLiveDepth(vec2 uv) {
-  if (uDepthSource == 0) return texture2D(uDepthTex, uv).r;
+  if (uDepthSource == 0) {
+    return (uIsBaseline > 0.5 || uUseComposed3D > 0.5 || uViewMode == 2 || uViewMode == 3)
+      ? texture2D(uComposedDepthTex, uv).r
+      : texture2D(uDepthTex, uv).r;
+  }
   if (uDepthSource == 1) return texture2D(uDepthM1Tex, uv).r;
   if (uDepthSource == 2) return texture2D(uDepthM2Tex, uv).r;
   if (uDepthSource == 3) return texture2D(uDepthM3Tex, uv).r;
+  if (uDepthSource == 4) return texture2D(uDepthM4Tex, uv).r;
   float d1 = texture2D(uDepthM1Tex, uv).r;
   float d2 = texture2D(uDepthM2Tex, uv).r;
   float d3 = texture2D(uDepthM3Tex, uv).r;
-  float ws = max(uFusionWeights.x + uFusionWeights.y + uFusionWeights.z, 1e-4);
-  return (uFusionWeights.x * d1 + uFusionWeights.y * d2 + uFusionWeights.z * d3) / ws;
+  float d4 = texture2D(uDepthM4Tex, uv).r;
+  float ws = max(uFusionWeights.x + uFusionWeights.y + uFusionWeights.z + uFusionWeights.w, 1e-4);
+  return (uFusionWeights.x * d1 + uFusionWeights.y * d2 + uFusionWeights.z * d3 + uFusionWeights.w * d4) / ws;
 }
 
 // Analytical Turbo colormap for real-time GPU depth method comparison & live fusion
@@ -260,7 +279,7 @@ void main() {
     col = mix(col, vec3(0.86, 0.76, 0.52), silRim * explodeT * 0.26);
   }
 
-  // ---- View Mode Overrides (Live GPU Depth Colormaps for Instant 3-Method Comparison!) ----
+  // ---- View Mode Overrides (Live GPU Depth Colormaps & CLPD 14-Class Semantic Overlay) ----
   if (uViewMode == 2) {
     col = inkDepthColor(liveD);
   } else if (uViewMode == 3) {
@@ -270,6 +289,8 @@ void main() {
     vec3 muted = mix(vec3(luma * 0.85), col, 0.35);
     vec3 highlight = mix(vec3(0.86, 0.32, 0.24), vec3(0.95, 0.72, 0.30), smoothstep(0.35, 0.85, synth));
     col = mix(muted, highlight, smoothstep(0.08, 0.55, synth) * 0.88);
+  } else if (uViewMode == 5) {
+    col = texture2D(uClpdSemTex, vUv).rgb;
   }
 
   // ---- Depth Contour Scan Wave ----

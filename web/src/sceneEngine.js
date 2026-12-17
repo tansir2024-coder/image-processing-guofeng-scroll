@@ -84,14 +84,15 @@ export class GuofengSceneEngine {
     // Interactive state
     this.state = {
       interactionMode: "pan", // "pan" | "orbit" | "scribble"
-      viewMode: 0, // 0=3D, 1=Original, 2=InkDepth, 3=ColorDepth, 4=SynthHighlight
+      viewMode: 0, // 0=3D, 1=Original, 2=InkDepth, 3=ColorDepth, 4=SynthHighlight, 5=CLPD_Semantic
       controlGroup: "ours", // "ours" | "traditional" | "baseline"
-      depthSource: 0, // 0=BakedFused, 1=M1_ViT, 2=M2_DepthPro, 3=M3_SAM, 4=LiveGPUFusion
-      fusionWeights: { w1: 0.30, w2: 0.15, w3: 0.55 },
+      depthSource: 0, // 0=ComposedActive, 1=M1_ViT, 2=M2_DepthPro, 3=M3_SAM, 4=M4_DomainBridge, 5=LiveGPU4Fusion
+      useComposed3D: false,
+      fusionWeights: { w1: 0.35, w2: 0.10, w3: 0.35, w4: 0.20 },
       splitEnabled: false,
       splitX: 0.5,
       leftConfig: { group: "ours", viewMode: 2, depthSource: 1 },
-      rightConfig: { group: "ours", viewMode: 2, depthSource: 4 },
+      rightConfig: { group: "ours", viewMode: 2, depthSource: 0 },
 
       depthScale: 0.46,
       reliefProgress: 1.0,
@@ -511,18 +512,33 @@ export class GuofengSceneEngine {
       const m1File = z.def.assets.depthM1 || z.def.assets.depth;
       const m2File = z.def.assets.depthM2 || z.def.assets.depth;
       const m3File = z.def.assets.depthM3 || z.def.assets.depth;
-      const [origTex, depthTex, depthM1Tex, depthM2Tex, depthM3Tex, normalTex, waterTex, synthAllTex, origImg] =
-        await Promise.all([
-          this._loadTexture(u(z.def.assets.original), true),
-          this._loadTexture(u(z.def.assets.depth), false),
-          this._loadTexture(u(m1File), false),
-          this._loadTexture(u(m2File), false),
-          this._loadTexture(u(m3File), false),
-          this._loadTexture(u(z.def.assets.normal), false),
-          this._loadTexture(u(z.def.assets.waterMask), false),
-          this._loadTexture(u(z.def.assets.inpaintMaskAll), false),
-          this._loadHtmlImage(u(z.def.assets.original)),
-        ]);
+      const m4File = z.def.assets.depthM4 || m1File;
+      const clpdFile = z.def.assets.clpdSemVis || z.def.assets.original;
+      const [
+        origTex,
+        depthTex,
+        depthM1Tex,
+        depthM2Tex,
+        depthM3Tex,
+        depthM4Tex,
+        clpdSemTex,
+        normalTex,
+        waterTex,
+        synthAllTex,
+        origImg,
+      ] = await Promise.all([
+        this._loadTexture(u(z.def.assets.original), true),
+        this._loadTexture(u(z.def.assets.depth), false),
+        this._loadTexture(u(m1File), false),
+        this._loadTexture(u(m2File), false),
+        this._loadTexture(u(m3File), false),
+        this._loadTexture(u(m4File), false),
+        this._loadTexture(u(clpdFile), true),
+        this._loadTexture(u(z.def.assets.normal), false),
+        this._loadTexture(u(z.def.assets.waterMask), false),
+        this._loadTexture(u(z.def.assets.inpaintMaskAll), false),
+        this._loadHtmlImage(u(z.def.assets.original)),
+      ]);
 
       const layerPack = await Promise.all(
         z.def.layers.map(async (l) => {
@@ -538,7 +554,18 @@ export class GuofengSceneEngine {
 
       // Abort if user switched scenes while loading
       if (this.manifest !== myManifest) {
-        [origTex, depthTex, depthM1Tex, depthM2Tex, depthM3Tex, normalTex, waterTex, synthAllTex].forEach((t) => t.dispose());
+        [
+          origTex,
+          depthTex,
+          depthM1Tex,
+          depthM2Tex,
+          depthM3Tex,
+          depthM4Tex,
+          clpdSemTex,
+          normalTex,
+          waterTex,
+          synthAllTex,
+        ].forEach((t) => t.dispose());
         layerPack.forEach((p) => {
           p.oursTex.dispose();
           p.tradTex.dispose();
@@ -548,7 +575,18 @@ export class GuofengSceneEngine {
         return;
       }
 
-      z.baseTextures = [origTex, depthTex, depthM1Tex, depthM2Tex, depthM3Tex, normalTex, waterTex, synthAllTex];
+      z.baseTextures = [
+        origTex,
+        depthTex,
+        depthM1Tex,
+        depthM2Tex,
+        depthM3Tex,
+        depthM4Tex,
+        clpdSemTex,
+        normalTex,
+        waterTex,
+        synthAllTex,
+      ];
       layerPack.forEach((p) => z.baseTextures.push(p.oursTex, p.tradTex, p.lDepthTex, p.synthTex));
       z.baseOrigImg = origImg;
 
@@ -562,11 +600,15 @@ export class GuofengSceneEngine {
         uDetailHfTex: { value: this.paperGrainTex },
         uPaperGrainTex: { value: this.paperGrainTex },
         uDepthTex: { value: lDepthTex },
+        uComposedDepthTex: { value: depthTex },
         uDepthM1Tex: { value: depthM1Tex },
         uDepthM2Tex: { value: depthM2Tex },
         uDepthM3Tex: { value: depthM3Tex },
+        uDepthM4Tex: { value: depthM4Tex },
+        uClpdSemTex: { value: clpdSemTex },
         uDepthSource: { value: 0 },
-        uFusionWeights: { value: new THREE.Vector3(0.30, 0.15, 0.55) },
+        uUseComposed3D: { value: 0.0 },
+        uFusionWeights: { value: new THREE.Vector4(0.35, 0.10, 0.35, 0.20) },
         uNormalTex: { value: normalTex },
         uWaterMaskTex: { value: waterTex },
         uSynthMaskTex: { value: synthTex },
@@ -794,8 +836,8 @@ export class GuofengSceneEngine {
     this.state.depthSource = src;
   }
 
-  setFusionWeights(w1, w2, w3) {
-    this.state.fusionWeights = { w1, w2, w3 };
+  setFusionWeights(w1, w2, w3, w4 = 0.0) {
+    this.state.fusionWeights = { w1, w2, w3, w4 };
   }
 
   /** Map a normalized screen point (0..1, 0..1) into global scroll normalized UV (0..1, 0..1) for scribble brush. */
@@ -809,27 +851,64 @@ export class GuofengSceneEngine {
     };
   }
 
-  /** Reload updated depth & normal textures across all loaded zones right after scribble propagation (< 1s). */
-  async reloadBakedDepthTextures() {
+  /**
+   * Hot-reload updated composed depth & normal textures across all loaded zones right after
+   * stackable modifier composition or scribble propagation (< 1s).
+   * If `reloadLayers` is true, also reloads all 5 newly baked LaMa RGBA/depth/synth textures!
+   */
+  async reloadBakedDepthTextures(reloadLayers = false) {
     this._cacheBust = `?v=${Date.now()}`;
+    this.state.useComposed3D = !reloadLayers;
     const promises = [];
     for (const z of this.zones) {
       if (z.status === "unloaded" || z.status === "loading-base") continue;
       const zBase = `${this.baseUrl}/zones/${z.def.id}`;
       const u = (f) => `${zBase}/${f}${this._cacheBust}`;
+      const baseJobs = [
+        this._loadTexture(u(z.def.assets.depth), false),
+        this._loadTexture(u(z.def.assets.normal), false),
+      ];
+      if (z.def.assets.clpdSemVis) {
+        baseJobs.push(this._loadTexture(u(z.def.assets.clpdSemVis), true).catch(() => null));
+      }
+
       promises.push(
-        Promise.all([
-          this._loadTexture(u(z.def.assets.depth), false),
-          this._loadTexture(u(z.def.assets.normal), false),
-        ]).then(([newDepth, newNorm]) => {
+        Promise.all(baseJobs).then(async ([newDepth, newNorm, newClpd]) => {
           if (z.baselineMesh) {
             z.baselineMesh.material.uniforms.uDepthTex.value = newDepth;
+            z.baselineMesh.material.uniforms.uComposedDepthTex.value = newDepth;
             z.baselineMesh.material.uniforms.uNormalTex.value = newNorm;
+            if (newClpd) z.baselineMesh.material.uniforms.uClpdSemTex.value = newClpd;
           }
           z.layerMeshes.forEach((m) => {
+            m.material.uniforms.uComposedDepthTex.value = newDepth;
             m.material.uniforms.uNormalTex.value = newNorm;
+            if (newClpd) m.material.uniforms.uClpdSemTex.value = newClpd;
           });
           z.baseTextures.push(newDepth, newNorm);
+          if (newClpd) z.baseTextures.push(newClpd);
+
+          if (reloadLayers && z.layerMeshes.length === z.def.layers.length) {
+            const layerReload = await Promise.all(
+              z.def.layers.map(async (l) => {
+                const [oursTex, lDepthTex, synthTex] = await Promise.all([
+                  this._loadTexture(u(l.oursTexture), true),
+                  this._loadTexture(u(l.depthTexture), false),
+                  this._loadTexture(u(l.synthMask), false),
+                ]);
+                return { oursTex, lDepthTex, synthTex };
+              })
+            );
+            layerReload.forEach((lr, idx) => {
+              const m = z.layerMeshes[idx];
+              if (!m) return;
+              m.userData.oursTex = lr.oursTex;
+              m.material.uniforms.uColorTex.value = lr.oursTex;
+              m.material.uniforms.uDepthTex.value = lr.lDepthTex;
+              m.material.uniforms.uSynthMaskTex.value = lr.synthTex;
+              z.baseTextures.push(lr.oursTex, lr.lDepthTex, lr.synthTex);
+            });
+          }
         })
       );
     }
@@ -1069,6 +1148,7 @@ export class GuofengSceneEngine {
     const useBaseline =
       groupName === "baseline" ||
       viewMode === 1 ||
+      viewMode === 5 ||
       ((viewMode === 2 || viewMode === 3) && depthSource >= 0);
 
     const fw = this.state.fusionWeights;
@@ -1078,11 +1158,12 @@ export class GuofengSceneEngine {
         const u = mesh.material.uniforms;
         u.uTime.value = this.elapsed;
         u.uDepthScale.value = this.state.depthScale;
-        u.uReliefProgress.value = viewMode === 1 ? 0.0 : this.state.reliefProgress;
+        u.uReliefProgress.value = viewMode === 1 || viewMode === 5 ? 0.0 : this.state.reliefProgress;
         u.uExplodeOffset.value = this.state.explode;
         u.uViewMode.value = viewMode;
         u.uDepthSource.value = depthSource;
-        u.uFusionWeights.value.set(fw.w1, fw.w2, fw.w3);
+        u.uUseComposed3D.value = this.state.useComposed3D ? 1.0 : 0.0;
+        u.uFusionWeights.value.set(fw.w1, fw.w2, fw.w3, fw.w4 || 0.0);
         u.uEnableSrBoost.value = this.state.enableSrBoost && groupName === "ours" ? 1.0 : 0.0;
         u.uUhdLoaded.value = z.uhdBlend;
         u.uZoomBoost.value = zoomBoost;

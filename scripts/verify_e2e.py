@@ -50,6 +50,26 @@ def main() -> None:
     assert r_web.status_code == 200 and "Guofeng Scroll 3D" in r_web.text
     print("WEB FRONTEND INDEX: OK")
 
+    r_schema = client.get("/api/composable-schema")
+    assert r_schema.status_code == 200, r_schema.text
+    schema = r_schema.json()
+    print("COMPOSABLE SCHEMA:", len(schema["estimators"]), "estimators,", len(schema["modifiers"]), "modifiers,", len(schema["presets"]), "presets")
+    assert len(schema["estimators"]) == 4 and len(schema["modifiers"]) >= 7
+
+    # Live compose-depth test (stacking teammate + CLPD + ours dynamically!)
+    r_comp = client.post(
+        f"/api/scenes/{s0['id']}/compose-depth",
+        json={
+            "preset": "optimal_fusion",
+            "weights": {"m1_vit": 0.35, "m2_depthpro": 0.10, "m3_semantic": 0.35, "m4_domain_bridge": 0.20},
+            "modifiers": ["clpd_sky_water", "clpd_tree_anchor", "clpd_arch_boost", "tm_void_prior", "tm_contact_order", "sanyuan_guided"],
+            "rebuildLayers": False,
+        },
+    )
+    assert r_comp.status_code == 200, r_comp.text
+    comp = r_comp.json()
+    print("LIVE COMPOSE DEPTH:", comp["elapsedMs"], "ms, modifiers:", comp["activeComposition"]["modifiers"])
+
     img = Image.open(ROOT / "assets" / "scenes" / s0["id"] / "overview.jpg").crop((200, 100, 520, 420))
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=92)
@@ -59,7 +79,7 @@ def main() -> None:
     roi = r_roi.json()
     print("ROI 4060 BOOST:", {k: v for k, v in roi.items() if k != "imageBase64"})
     assert roi["width"] == 640 and roi["height"] == 640
-    print("ALL V2 END-TO-END TESTS PASSED!")
+    print("ALL V4 COMPOSABLE END-TO-END TESTS PASSED!")
 
 
 if __name__ == "__main__":

@@ -20,7 +20,8 @@ from pydantic import BaseModel
 import torch
 
 from pipeline.config import ASSETS_DIR, PROJECT_ROOT, SCENES_DIR, PipelineConfig
-from pipeline.runner import apply_scribbles_to_scene, run_pipeline
+from pipeline.depth_methods import get_composable_schema
+from pipeline.runner import apply_scribbles_to_scene, compose_scene_depth, run_pipeline
 from pipeline.superres import DetailEnhancer
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -66,6 +67,27 @@ class ScribbleRefineRequest(BaseModel):
     w1: float = 0.30
     w2: float = 0.40
     w3: float = 0.30
+
+
+class ComposeDepthRequest(BaseModel):
+    preset: str = "custom"
+    weights: Dict[str, float] = {
+        "m1_vit": 0.35,
+        "m2_depthpro": 0.10,
+        "m3_semantic": 0.35,
+        "m4_domain_bridge": 0.20,
+    }
+    modifiers: list[str] = [
+        "clpd_sky_water",
+        "clpd_tree_anchor",
+        "clpd_arch_boost",
+        "tm_void_prior",
+        "tm_contact_order",
+        "sanyuan_guided",
+    ]
+    scribbles: list[ScribbleItem] = []
+    params: Dict[str, float | int | str] = {}
+    rebuildLayers: bool = False
 
 
 def _slugify(name: str) -> str:
@@ -289,6 +311,46 @@ def enhance_roi(req: RoiRequest) -> Dict:
         "backend": backend,
         "elapsedMs": elapsed_ms,
     }
+
+
+@app.get("/api/composable-schema")
+def composable_schema() -> Dict:
+    """Return all decoupled base estimators, stackable modifier functions, and preset recipes."""
+    return get_composable_schema()
+
+
+@app.post("/api/scenes/{scene_id}/compose-depth")
+def compose_depth(scene_id: str, req: ComposeDepthRequest) -> Dict:
+    """
+    Stackable / Toggleable Function Composition API:
+    Dynamically runs any checked subset of our methods + CLPD SegFormer-B5 geometric priors
+    + Teammate `guhua-stereo-viewer` priors + Domain Bridge + Scribbles across all zones!
+    """
+    scene_dir = SCENES_DIR / scene_id
+    if not (scene_dir / "manifest.json").exists():
+        raise HTTPException(status_code=404, detail="Scene not found")
+    scribbles = [s.model_dump() for s in req.scribbles]
+    if req.rebuildLayers:
+        with _gpu_lock:
+            _release_roi_enhancer()
+            return compose_scene_depth(
+                scene_dir=scene_dir,
+                weights=req.weights,
+                enabled_modifiers=req.modifiers,
+                scribbles=scribbles,
+                params=req.params,
+                rebuild_layers=True,
+                preset=req.preset,
+            )
+    return compose_scene_depth(
+        scene_dir=scene_dir,
+        weights=req.weights,
+        enabled_modifiers=req.modifiers,
+        scribbles=scribbles,
+        params=req.params,
+        rebuild_layers=False,
+        preset=req.preset,
+    )
 
 
 @app.post("/api/scenes/{scene_id}/scribble-refine")

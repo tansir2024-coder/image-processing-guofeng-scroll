@@ -6,8 +6,9 @@ __pycache__/
 venv/
 *.egg-info/
 
-# Models & caches
+# Models, datasets & caches
 models/
+datasets/
 *.pth
 *.pt
 *.ckpt

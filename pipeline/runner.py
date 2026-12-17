@@ -14,15 +14,22 @@ import torch
 
 from .config import PipelineConfig, SCENES_DIR
 from .depth_methods import (
+    PRESET_RECIPES,
+    compose_depth_pipeline,
     compute_normal_map,
+    detect_silk_or_paper_mask,
     detect_water_mask,
     estimate_depth_depthpro,
+    estimate_depth_domain_bridge,
     estimate_depth_semantic_sam,
     estimate_depth_vit_patchfusion,
-    fuse_depth_methods,
+    get_composable_schema,
+    predict_clpd_semantics,
     refine_depth_scribbles,
+    render_clpd_semantic_map,
     render_colormap_depth,
     render_ink_depth,
+    segment_slic_ink_regions,
 )
 from .inpainting import LaMaInpainter, traditional_inpaint_color
 from .layering import bleed_alpha_edges, compute_global_depth_thresholds, segment_depth_layers
@@ -191,17 +198,21 @@ def run_pipeline(
     style: str = "blue-green",
     output_root: Path = SCENES_DIR,
     config: Optional[PipelineConfig] = None,
-    fusion_weights: Tuple[float, float, float] = (0.30, 0.15, 0.55),
+    fusion_weights: Optional[Dict[str, float]] = None,
+    enabled_modifiers: Optional[List[str]] = None,
     progress_cb: Optional[ProgressCallback] = None,
 ) -> Dict:
     """
-    Guofeng Scroll 3D v3 Pipeline — Decoupled 3-Method Depth Comparison, Multi-Frequency Fusion,
-    Partitioned Ultra-HD Streaming & Crisp 5-Layer Inpainting:
-      - Method 1: estimate_depth_vit_patchfusion (Depth-Anything-V2-Large PatchFusion)
-      - Method 2: estimate_depth_depthpro        (Apple Depth Pro 1536px sharp boundaries)
-      - Method 3: estimate_depth_semantic_sam    (SAM instance-level object stratification)
-      - Fusion:   fuse_depth_methods             (Multi-frequency weighted fusion of all 3)
-    Exports all 3 individual depth maps per zone so the web UI can compare & live-blend them at 165 FPS!
+    Guofeng Scroll 3D v4 Composable Pipeline — Decoupled & Stackable Multi-Paradigm Engine:
+      Base Estimators (4):
+        - m1_vit           : Depth-Anything-V2-Large PatchFusion (ours)
+        - m2_depthpro      : Apple Depth Pro 1536px sharp edges (ours)
+        - m3_semantic      : SAM ViT-B instance stratification (ours)
+        - m4_domain_bridge : Painting->Photo->Depth Domain Bridge (arXiv:2403.03408)
+      Stackable Modifiers (7+ toggleable functions):
+        - CLPD SegFormer-B5 (Sky/Water plane, Tree Root Anchor, Building/Bridge/Boat Prominence)
+        - Teammate `guhua-stereo-viewer` (VoidPrior, InkPrior v2, SLIC + Contact-Point Ordering)
+        - Guofeng Three-Distances + Ink Guided Filter + Interactive Scribble Brush
     """
     cfg = config or PipelineConfig()
     t_total_start = time.perf_counter()
@@ -246,41 +257,100 @@ def run_pipeline(
 
     work_rgb = cv2.resize(full_rgb, (work_w, work_h), interpolation=cv2.INTER_AREA)
 
-    # ---- Decoupled Method 1: Depth-Anything-V2-Large PatchFusion ----
-    notify("depth_m1", 0.10, "方法1 · ViT双尺度深度估计 (Depth-Anything-V2-Large PatchFusion)")
+    # ---- Base Estimator 1: Depth-Anything-V2-Large PatchFusion ----
+    notify("depth_m1", 0.08, "基底1 · ViT双尺度深度估计 (Depth-Anything-V2-Large PatchFusion)")
     res_m1 = estimate_depth_vit_patchfusion(work_rgb, cfg, layout=layout)
     timings["m1_vit_s"] = res_m1.elapsed_s
 
-    # ---- Decoupled Method 2: Apple Depth Pro (Route 1 High-Freq Geometry) ----
-    notify("depth_m2", 0.22, "方法2 · 高频锐边深度估计 (Apple Depth Pro 1536px)")
+    # ---- Base Estimator 2: Apple Depth Pro 1536px ----
+    notify("depth_m2", 0.18, "基底2 · 高频锐边深度估计 (Apple Depth Pro 1536px)")
     res_m2 = estimate_depth_depthpro(work_rgb, cfg, layout=layout)
     timings["m2_depthpro_s"] = res_m2.elapsed_s
 
-    # ---- Decoupled Method 3: SAM Semantic Instance Stratification (Route 3a) ----
-    # Feed balanced pre-blend of M1 + M2 as initial depth reference for SAM instance stratification
-    notify("depth_m3", 0.34, "方法3 · SAM 语义实例分割深度精修 (对象级层次分离)")
+    # ---- Base Estimator 3: SAM Semantic Instance Stratification ----
+    notify("depth_m3", 0.28, "基底3 · SAM 语义实例分割深度精修 (对象级层次分离)")
     ref_for_sam = (0.75 * res_m1.depth + 0.25 * res_m2.depth).astype(np.float32)
     res_m3 = estimate_depth_semantic_sam(work_rgb, ref_for_sam, cfg, layout=layout)
     timings["m3_semantic_s"] = res_m3.elapsed_s
 
-    # ---- Multi-Frequency Fusion of All 3 Methods ----
-    notify("fusion", 0.44, f"三法多频融合 {fusion_weights}")
-    depths_map = {"m1_vit": res_m1, "m2_depthpro": res_m2, "m3_semantic": res_m3}
-    res_fused = fuse_depth_methods(depths_map, fusion_weights, work_rgb, cfg)
-    timings["fusion_s"] = res_fused.elapsed_s
+    # ---- Base Estimator 4: Painting->Photo Domain Bridge (arXiv:2403.03408) ----
+    notify("depth_m4", 0.36, "基底4 · 古画写实域桥接估深 (ControlNet-Lineart + SD1.5)")
+    res_m4, bridged_photo_rgb = estimate_depth_domain_bridge(work_rgb, cfg, layout=layout)
+    timings["m4_domain_bridge_s"] = res_m4.elapsed_s
+    bridge_available = res_m4.model_name != "domain-bridge-unavailable"
 
-    depth_opt = res_fused.depth
-    top_sky_global = res_fused.top_sky_mask
+    # ---- CLPD Fine-Tuned SegFormer-B5 14-Class Semantic Parser ----
+    notify("clpd_sem", 0.42, "微调语义 · 故宫 CLPD 14类山水语义解析 (SegFormer-B5)")
+    sem_global, clpd_meta = predict_clpd_semantics(work_rgb, cfg)
+    timings["clpd_semantic_s"] = clpd_meta["elapsed_s"]
+
+    # ---- Teammate SLIC Lab-Merge Ink Region Segmentation ----
+    t_slic = time.perf_counter()
+    slic_global = segment_slic_ink_regions(work_rgb, max_side=512, max_layers=14)
+    timings["teammate_slic_s"] = round(time.perf_counter() - t_slic, 3)
+
+    # ---- Composable Stackable Pipeline Execution ----
+    notify("compose", 0.46, "执行可叠加函数管线（CLPD语义三件套 + 队友先验/触地点定序 + 三远引导）")
+    default_preset = PRESET_RECIPES["optimal_fusion"]
+    if isinstance(fusion_weights, (tuple, list)):
+        w_dict = {
+            "m1_vit": float(fusion_weights[0]),
+            "m2_depthpro": float(fusion_weights[1]),
+            "m3_semantic": float(fusion_weights[2]),
+            "m4_domain_bridge": 0.20 if bridge_available else 0.0,
+        }
+    elif isinstance(fusion_weights, dict):
+        w_dict = dict(fusion_weights)
+    else:
+        w_dict = dict(default_preset["weights"])
+        if not bridge_available:
+            w_dict["m4_domain_bridge"] = 0.0
+
+    active_mods = list(enabled_modifiers) if enabled_modifiers is not None else list(default_preset["modifiers"])
+    base_depths_global = {
+        "m1_vit": res_m1.depth,
+        "m2_depthpro": res_m2.depth,
+        "m3_semantic": res_m3.depth,
+        "m4_domain_bridge": res_m4.depth if bridge_available else res_m1.depth,
+    }
+    depth_opt, compose_meta = compose_depth_pipeline(
+        base_depths=base_depths_global,
+        rgb=work_rgb,
+        weights=w_dict,
+        enabled_modifiers=active_mods,
+        sem_map=sem_global,
+        slic_labels=slic_global,
+        params={"layout": layout, "framing": "pingyuan" if layout == "wide-scroll" else "gaoyuan"},
+    )
+    timings["compose_s"] = round(compose_meta["elapsed_ms"] / 1000.0, 3)
+
+    _, top_sky_silk = detect_silk_or_paper_mask(work_rgb)
+    # Combine CLPD semantic sky (ID=10) with hole-filled top silk mask for spotless Layer 0
+    top_sky_global = np.clip(top_sky_silk | ((sem_global == 10).astype(np.uint8)), 0, 1)
     global_thresholds = compute_global_depth_thresholds(depth_opt, cfg.num_layers, top_sky_mask=top_sky_global)
-    water_global = detect_water_mask(work_rgb, depth_opt)
+    water_global = np.maximum(
+        detect_water_mask(work_rgb, depth_opt),
+        cv2.GaussianBlur((sem_global == 1).astype(np.float32), (0, 0), 3.0) * 0.85,
+    ).astype(np.float32)
 
-    # Save global overview depth comparisons (great for inspection & thesis figures!)
+    # Save global overview diagnostic maps (great for thesis figures & visual verification!)
     ov_size = (overview_rgb.shape[1], overview_rgb.shape[0])
     _save_gray(out_dir / "depth_overview.png", cv2.resize(depth_opt, ov_size))
     _save_rgb(out_dir / "depth_ink_overview.jpg", render_ink_depth(cv2.resize(depth_opt, ov_size)), quality=90)
     _save_rgb(out_dir / "depth_m1_overview.jpg", render_ink_depth(cv2.resize(res_m1.depth, ov_size)), quality=90)
     _save_rgb(out_dir / "depth_m2_overview.jpg", render_ink_depth(cv2.resize(res_m2.depth, ov_size)), quality=90)
     _save_rgb(out_dir / "depth_m3_overview.jpg", render_ink_depth(cv2.resize(res_m3.depth, ov_size)), quality=90)
+    _save_rgb(out_dir / "depth_m4_overview.jpg", render_ink_depth(cv2.resize(res_m4.depth, ov_size)), quality=90)
+    _save_rgb(
+        out_dir / "clpd_sem_overview.jpg",
+        render_clpd_semantic_map(cv2.resize(sem_global, ov_size, interpolation=cv2.INTER_NEAREST), overview_rgb),
+        quality=90,
+    )
+    _save_rgb(
+        out_dir / "domain_bridge_overview.jpg",
+        cv2.resize(bridged_photo_rgb, ov_size, interpolation=cv2.INTER_AREA),
+        quality=90,
+    )
 
     # ---- Per-Zone Layering + LaMa Joint Inpainting + Export All 3 Depth Channels ----
     notify("zones", 0.48, f"构建 {len(zone_defs)} 个无缝重叠分区（5层 + LaMa/传统对照组 + 三法深度资产）")
@@ -314,15 +384,22 @@ def run_pipeline(
         z_d1 = cv2.resize(res_m1.depth[wy0:wy1, wx0:wx1], (bw, bh), interpolation=cv2.INTER_LINEAR)
         z_d2 = cv2.resize(res_m2.depth[wy0:wy1, wx0:wx1], (bw, bh), interpolation=cv2.INTER_LINEAR)
         z_d3 = cv2.resize(res_m3.depth[wy0:wy1, wx0:wx1], (bw, bh), interpolation=cv2.INTER_LINEAR)
+        z_d4 = cv2.resize(base_depths_global["m4_domain_bridge"][wy0:wy1, wx0:wx1], (bw, bh), interpolation=cv2.INTER_LINEAR)
+        z_sem = cv2.resize(sem_global[wy0:wy1, wx0:wx1], (bw, bh), interpolation=cv2.INTER_NEAREST)
+        z_slic = cv2.resize(slic_global[wy0:wy1, wx0:wx1], (bw, bh), interpolation=cv2.INTER_NEAREST)
         z_water = cv2.resize(water_global[wy0:wy1, wx0:wx1], (bw, bh), interpolation=cv2.INTER_LINEAR)
         z_top_sky = cv2.resize(top_sky_global[wy0:wy1, wx0:wx1], (bw, bh), interpolation=cv2.INTER_NEAREST)
 
         _save_rgb(z_dir / "original.jpg", base_rgb, quality=92)
         _save_gray(z_dir / "depth.png", z_depth)
-        # Export all 3 decoupled method depth maps per zone for 165 FPS live web comparison & fusion!
+        # Export all 4 decoupled base depth maps + CLPD 14-class semantic map + Teammate SLIC regions!
         _save_gray(z_dir / "depth_m1.png", z_d1)
         _save_gray(z_dir / "depth_m2.png", z_d2)
         _save_gray(z_dir / "depth_m3.png", z_d3)
+        _save_gray(z_dir / "depth_m4.png", z_d4)
+        Image.fromarray(z_sem.astype(np.uint8), mode="L").save(z_dir / "clpd_sem.png", compress_level=3)
+        _save_rgb(z_dir / "clpd_sem_vis.jpg", render_clpd_semantic_map(z_sem, base_rgb), quality=90)
+        Image.fromarray(z_slic.astype(np.uint8), mode="L").save(z_dir / "slic_labels.png", compress_level=3)
         _save_rgb(z_dir / "depth_ink.jpg", render_ink_depth(z_depth), quality=90)
         _save_rgb(z_dir / "depth_color.jpg", render_colormap_depth(z_depth), quality=90)
         _save_rgb(z_dir / "normal.png", compute_normal_map(z_depth, strength=cfg.normal_strength))
@@ -421,6 +498,10 @@ def run_pipeline(
                     "depthM1": "depth_m1.png",
                     "depthM2": "depth_m2.png",
                     "depthM3": "depth_m3.png",
+                    "depthM4": "depth_m4.png",
+                    "clpdSem": "clpd_sem.png",
+                    "clpdSemVis": "clpd_sem_vis.jpg",
+                    "slicLabels": "slic_labels.png",
                     "depthInk": "depth_ink.jpg",
                     "depthColor": "depth_color.jpg",
                     "normal": "normal.png",
@@ -473,7 +554,7 @@ def run_pipeline(
     timings["total_s"] = total_s
 
     manifest = {
-        "version": 3,
+        "version": 4,
         "id": scene_id,
         "title": title or scene_id,
         "subtitle": subtitle or "极高清山水画立体场景",
@@ -493,7 +574,21 @@ def run_pipeline(
                 "elapsed_s": res_m3.elapsed_s,
                 "instances": res_m3.meta.get("instances", 0),
             },
-            "defaultWeights": res_fused.meta["weights"],
+            "m4_domain_bridge": {
+                "label": res_m4.label,
+                "model": res_m4.model_name,
+                "elapsed_s": res_m4.elapsed_s,
+                "available": bridge_available,
+            },
+            "clpd_semantic": clpd_meta,
+            "defaultWeights": compose_meta["weights"],
+        },
+        "activeComposition": {
+            "preset": "optimal_fusion",
+            "weights": compose_meta["weights"],
+            "modifiers": compose_meta["modifiers"],
+            "steps": compose_meta["steps"],
+            "revision": str(int(time.time() * 1000)),
         },
         "overview": {
             "image": "overview.jpg",
@@ -502,13 +597,16 @@ def run_pipeline(
             "depthM1": "depth_m1_overview.jpg",
             "depthM2": "depth_m2_overview.jpg",
             "depthM3": "depth_m3_overview.jpg",
+            "depthM4": "depth_m4_overview.jpg",
+            "clpdSemVis": "clpd_sem_overview.jpg",
+            "domainBridgePhoto": "domain_bridge_overview.jpg",
             "paperGrain": "paper_grain.png",
             "width": overview_rgb.shape[1],
             "height": overview_rgb.shape[0],
         },
         "zones": zone_manifests,
         "models": {
-            "depth": f"3-Method Fusion ({res_m1.model_name.split()[0]} + DepthPro + SAM)",
+            "depth": f"v4 Composable ({res_m1.model_name.split()[0]} + DepthPro + SAM + DomainBridge + CLPD-B5 + Teammate)",
             "inpaint": lama_backend_used,
             "superres": sr_backend_used,
             "device": cfg.device,
@@ -526,8 +624,178 @@ def run_pipeline(
         json.dumps(manifest, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
-    notify("done", 1.0, f"v3 三法深度融合与分区预处理完成（总耗时 {total_s:.1f}s，峰值显存 {peak_vram_mb:.0f} MB）")
+    notify("done", 1.0, f"v4 可叠加融合管线预处理完成（总耗时 {total_s:.1f}s，峰值显存 {peak_vram_mb:.0f} MB）")
     return manifest
+
+
+def compose_scene_depth(
+    scene_dir: Path,
+    weights: Dict[str, float],
+    enabled_modifiers: List[str],
+    scribbles: Optional[List[Dict]] = None,
+    params: Optional[Dict] = None,
+    rebuild_layers: bool = False,
+    preset: str = "custom",
+) -> Dict:
+    """
+    Live Composable / Stackable Depth Recomputation for any scene!
+    Runs the exact toggled subset of base estimators (m1..m4) and stackable modifier functions
+    (CLPD sky/water/tree/arch + Teammate VoidPrior/InkPrior/SLIC-Contact + Sanyuan Guided + Scribbles)
+    across all zones in ~0.5-1.5s.
+    Optionally (`rebuild_layers=True`) re-bakes all 5 crisp LaMa-inpainted layers to lock in
+    the winning configuration for Exploded View and wide-angle parallax!
+    """
+    t0 = time.perf_counter()
+    manifest_path = scene_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    layout = manifest.get("layout", "standard")
+    p_all = dict(params or {})
+    p_all.setdefault("layout", layout)
+    p_all.setdefault("framing", "pingyuan" if layout == "wide-scroll" else "gaoyuan")
+
+    zone_depths: List[Tuple[Dict, Path, np.ndarray, np.ndarray, np.ndarray]] = []
+    last_meta: Dict = {}
+
+    for z in manifest["zones"]:
+        z_dir = scene_dir / "zones" / z["id"]
+        rgb = np.array(Image.open(z_dir / "original.jpg").convert("RGB"))
+        h, w = rgb.shape[:2]
+
+        base_depths: Dict[str, np.ndarray] = {}
+        for key, fname in [
+            ("m1_vit", "depth_m1.png"),
+            ("m2_depthpro", "depth_m2.png"),
+            ("m3_semantic", "depth_m3.png"),
+            ("m4_domain_bridge", "depth_m4.png"),
+        ]:
+            fp = z_dir / fname
+            if fp.exists():
+                base_depths[key] = np.array(Image.open(fp).convert("L"), dtype=np.float32) / 255.0
+
+        if not base_depths:
+            base_depths["m1_vit"] = np.array(Image.open(z_dir / "depth.png").convert("L"), dtype=np.float32) / 255.0
+
+        sem_map = None
+        sem_p = z_dir / "clpd_sem.png"
+        if sem_p.exists():
+            sem_map = np.array(Image.open(sem_p).convert("L"), dtype=np.uint8)
+        elif any(m.startswith("clpd_") for m in enabled_modifiers):
+            sem_map, _ = predict_clpd_semantics(rgb)
+            Image.fromarray(sem_map, mode="L").save(sem_p, compress_level=3)
+            _save_rgb(z_dir / "clpd_sem_vis.jpg", render_clpd_semantic_map(sem_map, rgb), quality=90)
+
+        slic_labels = None
+        slic_p = z_dir / "slic_labels.png"
+        if slic_p.exists():
+            slic_labels = np.array(Image.open(slic_p).convert("L"), dtype=np.uint8)
+        elif "tm_contact_order" in enabled_modifiers:
+            slic_labels = segment_slic_ink_regions(rgb, max_side=512, max_layers=14)
+            Image.fromarray(slic_labels, mode="L").save(slic_p, compress_level=3)
+
+        # Map global scribbles into local zone normalized coords
+        u0, u1 = z["u0"], z["u1"]
+        v0, v1 = z["v0"], z["v1"]
+        local_scribbles = []
+        for s in (scribbles or []):
+            sx, sy = float(s["x"]), float(s["y"])
+            if (u0 - 0.05) <= sx <= (u1 + 0.05) and (v0 - 0.05) <= sy <= (v1 + 0.05):
+                local_scribbles.append(
+                    {
+                        "x": (sx - u0) / max(1e-5, u1 - u0),
+                        "y": (sy - v0) / max(1e-5, v1 - v0),
+                        "radius": float(s.get("radius", 0.03)),
+                        "targetDepth": float(s.get("targetDepth", 0.5)),
+                    }
+                )
+
+        composed, meta = compose_depth_pipeline(
+            base_depths=base_depths,
+            rgb=rgb,
+            weights=weights,
+            enabled_modifiers=enabled_modifiers,
+            sem_map=sem_map,
+            slic_labels=slic_labels,
+            scribbles=local_scribbles if local_scribbles else None,
+            params=p_all,
+        )
+        last_meta = meta
+
+        _save_gray(z_dir / "depth.png", composed)
+        _save_rgb(z_dir / "depth_ink.jpg", render_ink_depth(composed), quality=90)
+        _save_rgb(z_dir / "depth_color.jpg", render_colormap_depth(composed), quality=90)
+        _save_rgb(z_dir / "normal.png", compute_normal_map(composed, strength=4.6))
+
+        _, top_sky = detect_silk_or_paper_mask(rgb)
+        if sem_map is not None:
+            top_sky = np.clip(top_sky | (sem_map == 10).astype(np.uint8), 0, 1)
+        zone_depths.append((z, z_dir, rgb, composed, top_sky))
+
+    if rebuild_layers:
+        cfg = PipelineConfig(num_layers=int(manifest.get("numLayers", 5)))
+        # Compute shared thresholds across all zone depth maps
+        all_d = np.concatenate([zd[3].ravel()[::8] for zd in zone_depths])
+        all_sky = np.concatenate([zd[4].ravel()[::8] for zd in zone_depths])
+        global_thresholds = compute_global_depth_thresholds(
+            all_d.reshape(-1, 1), cfg.num_layers, top_sky_mask=all_sky.reshape(-1, 1)
+        )
+        lama = LaMaInpainter(cfg)
+        try:
+            for z, z_dir, rgb, composed, top_sky in zone_depths:
+                layers, _, _ = segment_depth_layers(
+                    composed,
+                    cfg,
+                    rgb_guide=rgb,
+                    fixed_thresholds=global_thresholds,
+                    top_sky_mask=top_sky,
+                )
+                bh, bw = rgb.shape[:2]
+                combined_synth = np.zeros((bh, bw), dtype=np.float32)
+                for l_idx, layer in enumerate(layers):
+                    ours_rgb, ours_depth, _ = lama.inpaint_layer(
+                        rgb=rgb,
+                        layer_depth=layer.layer_depth,
+                        visible_mask=layer.visible_mask,
+                        inpaint_mask=layer.inpaint_mask,
+                        depth_min=layer.depth_min,
+                        depth_max=layer.depth_max,
+                    )
+                    _save_rgba(z_dir / f"layer_{l_idx}_ours.png", ours_rgb, layer.render_alpha)
+                    _save_gray(z_dir / f"layer_{l_idx}_depth.png", ours_depth)
+                    packed = np.stack(
+                        [
+                            np.clip(layer.synthesized_mask * 255.0, 0, 255),
+                            np.clip(layer.crisp_visible * 255.0, 0, 255),
+                            np.clip(layer.silhouette_rim * 255.0, 0, 255),
+                        ],
+                        axis=-1,
+                    ).astype(np.uint8)
+                    _save_rgb(z_dir / f"layer_{l_idx}_synth_mask.png", packed)
+                    combined_synth = np.maximum(combined_synth, layer.synthesized_mask)
+                _save_gray(z_dir / "inpaint_mask_all.png", combined_synth)
+        finally:
+            lama.release()
+        manifest["thresholds"] = [round(t, 4) for t in global_thresholds]
+
+    revision = str(int(time.time() * 1000))
+    active_comp = {
+        "preset": preset,
+        "weights": last_meta.get("weights", weights),
+        "modifiers": last_meta.get("modifiers", enabled_modifiers),
+        "steps": last_meta.get("steps", []),
+        "revision": revision,
+    }
+    manifest["activeComposition"] = active_comp
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    return {
+        "status": "ok",
+        "elapsedMs": elapsed_ms,
+        "zoneCount": len(zone_depths),
+        "rebuildLayers": rebuild_layers,
+        "revision": revision,
+        "activeComposition": active_comp,
+    }
 
 
 def apply_scribbles_to_scene(
