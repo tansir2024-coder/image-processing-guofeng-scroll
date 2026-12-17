@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+
+# Models & caches
+models/
+*.pth
+*.pt
+*.ckpt
+*.onnx
+*.safetensors
+.cache/
+
+# Node / Frontend
+web/node_modules/
+web/dist/
+npm-debug.log*
+
+# Generated user uploads / temp
+assets/uploads/
+*.tmp
+
+# Local course notes & OS
+作业说明
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
