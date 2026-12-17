@@ -1,0 +1,44 @@
+"""Prepare and preprocess the default Guofeng landscape sample scenes on GPU."""
+from __future__ import annotations
+
+import logging
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from pipeline.config import PipelineConfig
+from pipeline.runner import run_pipeline
+from pipeline.sample_paintings import ensure_sample_paintings
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    samples = ensure_sample_paintings(prefer_download=True)
+    cfg = PipelineConfig(
+        max_size=1280,
+        num_layers=4,
+        dilation_px=64,
+        use_lama=True,
+        use_superres=True,
+    )
+    for item in samples:
+        print(f"\n=== Processing {item['title']} ({item['id']}) ===")
+        manifest = run_pipeline(
+            image_path=item["path"],
+            scene_id=item["id"],
+            title=item["title"],
+            subtitle=item["subtitle"],
+            style=item["style"],
+            config=cfg,
+        )
+        print(
+            f"Done: {manifest['id']} | Models={manifest['models']} | "
+            f"Timings={manifest['metrics']['timings']} | PeakVRAM={manifest['metrics']['peakVramMB']}MB"
+        )
+
+
+if __name__ == "__main__":
+    main()

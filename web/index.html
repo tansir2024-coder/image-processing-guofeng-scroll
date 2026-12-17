@@ -1,0 +1,298 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>古画立体浏览 · Guofeng Scroll 3D</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Noto+Serif+SC:wght@400;600;700&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body>
+    <div id="app">
+      <!-- Top Museum Bar -->
+      <header id="top-bar" class="ui-chrome">
+        <div class="brand">
+          <span class="seal-stamp">绘境</span>
+          <div class="brand-text">
+            <h1 id="scene-title">古画立体浏览</h1>
+            <p id="scene-subtitle">正在载入山水画卷资产...</p>
+          </div>
+        </div>
+
+        <div class="top-actions">
+          <select id="scene-select" class="gf-select" title="切换古画场景"></select>
+          <button id="btn-scroll-intro" class="gf-btn" title="播放长卷展开入画开场">长卷入画</button>
+          <button id="btn-upload" class="gf-btn accent">上传古画</button>
+          <button id="btn-record" class="gf-btn record-btn">● 录制 60FPS</button>
+          <button id="btn-cinema" class="gf-btn" title="快捷键 H 切换纯净展示模式">纯净模式 (H)</button>
+          <span id="gpu-badge" class="gpu-badge">检测 GPU...</span>
+        </div>
+      </header>
+
+      <!-- Main 3D Stage -->
+      <main id="stage-wrap">
+        <canvas id="gl-canvas"></canvas>
+
+        <!-- Scroll Unfurl Opening Curtain -->
+        <div id="scroll-curtain" class="scroll-curtain hidden">
+          <div class="curtain-half left"></div>
+          <div class="curtain-half right"></div>
+          <div class="curtain-badge">
+            <div class="curtain-seal">入画</div>
+            <div id="curtain-title" class="curtain-title">千里江山图</div>
+          </div>
+        </div>
+
+        <!-- Draggable Split-Screen Wiper -->
+        <div id="split-overlay" class="split-overlay hidden">
+          <div id="split-line" class="split-line">
+            <div class="split-handle" title="左右拖动对照">⇄</div>
+          </div>
+          <div id="split-label-left" class="split-pill left">对照组 A</div>
+          <div id="split-label-right" class="split-pill right">完整方案</div>
+        </div>
+
+        <!-- Guofeng Circular Magnifier Loupe -->
+        <canvas id="loupe-canvas" class="loupe-canvas hidden" width="240" height="240"></canvas>
+
+        <!-- Pure Cinema Exit Hint -->
+        <div id="cinema-hint" class="cinema-hint hidden">按 H 键退出纯净模式</div>
+
+        <!-- Loading Overlay -->
+        <div id="loading-mask" class="loading-mask">
+          <div class="loading-box">
+            <div class="seal-stamp lg">墨</div>
+            <div id="loading-text">正在加载多层立体山水资产...</div>
+          </div>
+        </div>
+      </main>
+
+      <!-- Right Collapsible Control Drawer -->
+      <aside id="control-panel" class="control-panel ui-chrome">
+        <button id="btn-toggle-panel" class="panel-collapse-btn" title="收起/展开控制面板">▸</button>
+
+        <div class="panel-scroll">
+          <!-- 1. View Modes -->
+          <section class="panel-sec">
+            <h3>视图一键切换</h3>
+            <div class="btn-grid cols-3" id="view-mode-btns">
+              <button class="chip active" data-view="0">3D 立体</button>
+              <button class="chip" data-view="1">原画</button>
+              <button class="chip" data-view="2">水墨深度</button>
+              <button class="chip" data-view="3">伪彩深度</button>
+              <button class="chip" data-view="4">补全高亮</button>
+              <button class="chip" id="btn-reset-cam">复位视角</button>
+            </div>
+          </section>
+
+          <!-- 2. Ablation & Split Comparison -->
+          <section class="panel-sec">
+            <h3>实验对照组 & 卷帘对比</h3>
+            <div class="btn-grid cols-3" id="group-btns">
+              <button class="chip active" data-group="ours">完整方案</button>
+              <button class="chip" data-group="traditional">对照B 传统</button>
+              <button class="chip" data-group="baseline">对照A 单层</button>
+            </div>
+
+            <label class="toggle-row">
+              <span>开启左右卷帘同屏对照</span>
+              <input type="checkbox" id="chk-split" />
+            </label>
+
+            <div id="split-selectors" class="split-selectors hidden">
+              <div class="sel-pair">
+                <span>左侧</span>
+                <select id="sel-left" class="gf-select sm">
+                  <option value="baseline:0" selected>对照A · 单层无补全</option>
+                  <option value="traditional:0">对照B · 传统修补</option>
+                  <option value="ours:1">原画平面</option>
+                  <option value="ours:2">水墨深度图</option>
+                  <option value="ours:3">伪彩深度图</option>
+                  <option value="ours:4">补全区域高亮</option>
+                </select>
+              </div>
+              <div class="sel-pair">
+                <span>右侧</span>
+                <select id="sel-right" class="gf-select sm">
+                  <option value="ours:0" selected>完整方案 (LaMa+超分)</option>
+                  <option value="traditional:0">对照B · 传统修补</option>
+                  <option value="ours:2">水墨深度图</option>
+                  <option value="ours:3">伪彩深度图</option>
+                </select>
+              </div>
+            </div>
+          </section>
+
+          <!-- 3. 3D Relief, Exploded Layers & Inpaint Growth -->
+          <section class="panel-sec">
+            <h3>立体分层与补全生长</h3>
+            <div class="slider-row">
+              <span>立体深度</span>
+              <input type="range" id="rng-depth" min="0.15" max="0.90" step="0.01" value="0.52" />
+              <em id="val-depth">0.52</em>
+            </div>
+            <div class="slider-row">
+              <span>爆炸分层</span>
+              <input type="range" id="rng-explode" min="0" max="0.60" step="0.01" value="0" />
+              <em id="val-explode">0%</em>
+            </div>
+            <div class="slider-row">
+              <span>补全生长</span>
+              <input type="range" id="rng-reveal" min="0" max="1" step="0.01" value="1" />
+              <em id="val-reveal">100%</em>
+            </div>
+            <button id="btn-demo-growth" class="gf-btn full">播放「爆炸分层 + 空洞→补全生长」</button>
+          </section>
+
+          <!-- 4. Zoom Dynamic Detail Enhancement -->
+          <section class="panel-sec">
+            <h3>缩放动态画质补强</h3>
+            <div class="lod-meter">
+              <div class="lod-head">
+                <span>当前倍率 <strong id="val-zoom">1.05×</strong></span>
+                <span>细节补强 <strong id="val-lod">0%</strong></span>
+              </div>
+              <div class="lod-track"><div id="lod-bar" class="lod-fill"></div></div>
+            </div>
+            <label class="toggle-row">
+              <span>视距自适应超分细节 (GLSL LOD)</span>
+              <input type="checkbox" id="chk-sr" checked />
+            </label>
+            <label class="toggle-row">
+              <span>国风圆形放大镜对照（低清 vs 超分）</span>
+              <input type="checkbox" id="chk-loupe" />
+            </label>
+            <button id="btn-roi-boost" class="gf-btn accent full">⚡ 4060 局部 ROI 实时精修超分</button>
+          </section>
+
+          <!-- 5. Guofeng Atmosphere & Lighting -->
+          <section class="panel-sec">
+            <div class="sec-head-row">
+              <h3>国风氛围与科技美学</h3>
+              <button id="btn-academic-mode" class="mini-link">学术纯净</button>
+            </div>
+            <div class="toggle-grid">
+              <label class="mini-chk"><input type="checkbox" id="chk-mist" checked /> 层间云雾</label>
+              <label class="mini-chk"><input type="checkbox" id="chk-life" checked /> 飞鸟松针</label>
+              <label class="mini-chk"><input type="checkbox" id="chk-water" checked /> 水面涟漪</label>
+              <label class="mini-chk"><input type="checkbox" id="chk-aerial" checked /> 空气透视</label>
+              <label class="mini-chk"><input type="checkbox" id="chk-hover" checked /> 微视差跟随</label>
+              <label class="mini-chk"><input type="checkbox" id="chk-dof" /> 移焦景深</label>
+            </div>
+            <div id="dof-row" class="slider-row hidden">
+              <span>景深焦点</span>
+              <input type="range" id="rng-focus" min="0.1" max="0.9" step="0.01" value="0.48" />
+              <em id="val-focus">0.48</em>
+            </div>
+            <div class="btn-grid cols-4" id="light-btns">
+              <button class="chip active" data-light="0">原画</button>
+              <button class="chip" data-light="1">晨雾</button>
+              <button class="chip" data-light="2">日照</button>
+              <button class="chip" data-light="3">暮色</button>
+            </div>
+            <button id="btn-contour" class="gf-btn full">✦ 触发深度等高线扫描波</button>
+          </section>
+
+          <!-- 6. Cinematic Camera Choreography -->
+          <section class="panel-sec">
+            <div class="sec-head-row">
+              <h3>电影级自动运镜（录视频推荐）</h3>
+              <button id="btn-stop-cine" class="mini-link">停止</button>
+            </div>
+            <div class="btn-grid cols-2" id="cine-btns">
+              <button class="chip" data-cine="scroll_intro">长卷入画总览</button>
+              <button class="chip" data-cine="wide_parallax">大角度视差漫游</button>
+              <button class="chip" data-cine="explode_growth">爆炸与补全生长</button>
+              <button class="chip" data-cine="zoom_detail_boost">缩放画质补强</button>
+              <button class="chip span-2" data-cine="ablation_showcase">三组算法卷帘自动对照</button>
+            </div>
+          </section>
+        </div>
+      </aside>
+
+      <!-- Bottom Telemetry Bar -->
+      <footer id="bottom-bar" class="bottom-bar ui-chrome">
+        <div class="tele-group">
+          <span>FPS <strong id="t-fps">60</strong></span>
+          <span>视角 <strong id="t-angle">0.0° / 0.0°</strong></span>
+          <span>左键旋转 · 右键/Shift平移 · 滚轮缩放 · 双击复位</span>
+        </div>
+        <div class="tele-group" id="t-metrics">算法指标加载中...</div>
+      </footer>
+
+      <!-- Upload Modal -->
+      <div id="upload-modal" class="modal hidden">
+        <div class="modal-card">
+          <div class="modal-head">
+            <h2>上传古画局部实时预处理</h2>
+            <button id="btn-close-upload" class="close-btn">✕</button>
+          </div>
+          <form id="upload-form" class="upload-form">
+            <label class="field">
+              <span>选择山水画图片 (JPG / PNG / WebP)</span>
+              <input type="file" id="inp-file" accept="image/*" required />
+            </label>
+            <div class="field-row">
+              <label class="field">
+                <span>画作标题</span>
+                <input type="text" id="inp-title" value="自定义山水局部" />
+              </label>
+              <label class="field">
+                <span>画风先验</span>
+                <select id="inp-style" class="gf-select">
+                  <option value="blue-green">青绿重彩</option>
+                  <option value="ink-wash">水墨留白</option>
+                </select>
+              </label>
+            </div>
+            <div class="field-row">
+              <label class="field">
+                <span>分层数量 (2~6)</span>
+                <input type="number" id="inp-layers" min="2" max="6" value="4" />
+              </label>
+              <label class="field">
+                <span>大角度外扩像素</span>
+                <input type="number" id="inp-dilation" min="32" max="120" value="64" />
+              </label>
+            </div>
+            <div id="upload-progress-wrap" class="progress-wrap hidden">
+              <div class="progress-track"><div id="upload-progress-bar" class="progress-fill"></div></div>
+              <p id="upload-progress-msg">等待中...</p>
+            </div>
+            <button type="submit" id="btn-submit-upload" class="gf-btn accent full">
+              开始 4060 GPU 预处理并生成立体场景
+            </button>
+          </form>
+        </div>
+      </div>
+
+      <!-- 4060 On-Demand ROI Super-Resolution Modal -->
+      <div id="roi-modal" class="modal hidden">
+        <div class="modal-card wide">
+          <div class="modal-head">
+            <h2>⚡ 本地 RTX 4060 局部视口实时精修对照</h2>
+            <button id="btn-close-roi" class="close-btn">✕</button>
+          </div>
+          <div id="roi-meta" class="roi-meta">正在发送当前放大视口至本地 CUDA 超分模型...</div>
+          <div class="roi-compare">
+            <figure>
+              <img id="roi-before" alt="原始视口裁剪" />
+              <figcaption>原始放大视口</figcaption>
+            </figure>
+            <figure class="roi-after-wrap">
+              <img id="roi-after" alt="4060 超分精修" />
+              <div id="roi-scanline" class="roi-scanline"></div>
+              <figcaption>4060 实时超分精修后</figcaption>
+            </figure>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

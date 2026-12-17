@@ -20,8 +20,9 @@ web/node_modules/
 web/dist/
 npm-debug.log*
 
-# Generated user uploads / temp
+# Generated user uploads / preprocessed scene packs / temp
 assets/uploads/
+assets/scenes/
 *.tmp
 
 # Local course notes & OS
