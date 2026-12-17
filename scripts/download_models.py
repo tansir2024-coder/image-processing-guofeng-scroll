@@ -49,6 +49,36 @@ DOWNLOADS = [
         "https://hf-mirror.com/ai-forever/Real-ESRGAN/resolve/main/RealESRGAN_x2.pth",
         50_000_000,
     ),
+    (
+        MODELS_DIR / "depth-pro" / "config.json",
+        "https://modelscope.cn/models/apple/DepthPro-hf/resolve/master/config.json",
+        500,
+    ),
+    (
+        MODELS_DIR / "depth-pro" / "preprocessor_config.json",
+        "https://modelscope.cn/models/apple/DepthPro-hf/resolve/master/preprocessor_config.json",
+        100,
+    ),
+    (
+        MODELS_DIR / "depth-pro" / "model.safetensors",
+        "https://modelscope.cn/models/apple/DepthPro-hf/resolve/master/model.safetensors",
+        1_500_000_000,
+    ),
+    (
+        MODELS_DIR / "sam-vit-base" / "config.json",
+        "https://modelscope.cn/models/facebook/sam-vit-base/resolve/master/config.json",
+        500,
+    ),
+    (
+        MODELS_DIR / "sam-vit-base" / "preprocessor_config.json",
+        "https://modelscope.cn/models/facebook/sam-vit-base/resolve/master/preprocessor_config.json",
+        100,
+    ),
+    (
+        MODELS_DIR / "sam-vit-base" / "model.safetensors",
+        "https://modelscope.cn/models/facebook/sam-vit-base/resolve/master/model.safetensors",
+        300_000_000,
+    ),
 ]
 
 

@@ -354,6 +354,39 @@ body,
   display: none;
 }
 
+.scribble-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 18;
+  cursor: crosshair;
+}
+
+.scribble-canvas.hidden {
+  display: none;
+}
+
+.scribble-box {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed rgba(212, 194, 158, 0.16);
+}
+
+.scribble-tools {
+  margin-top: 8px;
+}
+
+.scribble-tools.hidden {
+  display: none;
+}
+
+.scribble-status {
+  margin-top: 6px;
+  font-size: 10.5px;
+  color: var(--paper-muted);
+}
+
 /* ---- Interactive Scroll Minimap + Zone Streaming HUD ---- */
 .minimap-dock {
   position: fixed;

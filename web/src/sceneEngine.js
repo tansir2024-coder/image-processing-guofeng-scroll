@@ -83,13 +83,15 @@ export class GuofengSceneEngine {
 
     // Interactive state
     this.state = {
-      interactionMode: "pan", // "pan" (left-drag pan, right-drag rotate) | "orbit" (left-drag rotate, right-drag pan)
+      interactionMode: "pan", // "pan" | "orbit" | "scribble"
       viewMode: 0, // 0=3D, 1=Original, 2=InkDepth, 3=ColorDepth, 4=SynthHighlight
       controlGroup: "ours", // "ours" | "traditional" | "baseline"
+      depthSource: 0, // 0=BakedFused, 1=M1_ViT, 2=M2_DepthPro, 3=M3_SAM, 4=LiveGPUFusion
+      fusionWeights: { w1: 0.30, w2: 0.15, w3: 0.55 },
       splitEnabled: false,
       splitX: 0.5,
-      leftConfig: { group: "baseline", viewMode: 0 },
-      rightConfig: { group: "ours", viewMode: 0 },
+      leftConfig: { group: "ours", viewMode: 2, depthSource: 1 },
+      rightConfig: { group: "ours", viewMode: 2, depthSource: 4 },
 
       depthScale: 0.46,
       reliefProgress: 1.0,
@@ -506,12 +508,16 @@ export class GuofengSceneEngine {
     const myManifest = this.manifest;
 
     try {
-      const [origTex, depthTex, depthInkTex, depthColorTex, normalTex, waterTex, synthAllTex, origImg] =
+      const m1File = z.def.assets.depthM1 || z.def.assets.depth;
+      const m2File = z.def.assets.depthM2 || z.def.assets.depth;
+      const m3File = z.def.assets.depthM3 || z.def.assets.depth;
+      const [origTex, depthTex, depthM1Tex, depthM2Tex, depthM3Tex, normalTex, waterTex, synthAllTex, origImg] =
         await Promise.all([
           this._loadTexture(u(z.def.assets.original), true),
           this._loadTexture(u(z.def.assets.depth), false),
-          this._loadTexture(u(z.def.assets.depthInk), true),
-          this._loadTexture(u(z.def.assets.depthColor), true),
+          this._loadTexture(u(m1File), false),
+          this._loadTexture(u(m2File), false),
+          this._loadTexture(u(m3File), false),
           this._loadTexture(u(z.def.assets.normal), false),
           this._loadTexture(u(z.def.assets.waterMask), false),
           this._loadTexture(u(z.def.assets.inpaintMaskAll), false),
@@ -532,7 +538,7 @@ export class GuofengSceneEngine {
 
       // Abort if user switched scenes while loading
       if (this.manifest !== myManifest) {
-        [origTex, depthTex, depthInkTex, depthColorTex, normalTex, waterTex, synthAllTex].forEach((t) => t.dispose());
+        [origTex, depthTex, depthM1Tex, depthM2Tex, depthM3Tex, normalTex, waterTex, synthAllTex].forEach((t) => t.dispose());
         layerPack.forEach((p) => {
           p.oursTex.dispose();
           p.tradTex.dispose();
@@ -542,7 +548,7 @@ export class GuofengSceneEngine {
         return;
       }
 
-      z.baseTextures = [origTex, depthTex, depthInkTex, depthColorTex, normalTex, waterTex, synthAllTex];
+      z.baseTextures = [origTex, depthTex, depthM1Tex, depthM2Tex, depthM3Tex, normalTex, waterTex, synthAllTex];
       layerPack.forEach((p) => z.baseTextures.push(p.oursTex, p.tradTex, p.lDepthTex, p.synthTex));
       z.baseOrigImg = origImg;
 
@@ -552,12 +558,15 @@ export class GuofengSceneEngine {
 
       const makeUniforms = (colorTex, lDepthTex, synthTex, layerIdx, isBaseline) => ({
         uColorTex: { value: colorTex },
-        uSrTex: { value: origTex }, // upgraded seamlessly once UHD streams in
-        uDetailHfTex: { value: this.paperGrainTex }, // placeholder until UHD HF streams in
+        uSrTex: { value: origTex },
+        uDetailHfTex: { value: this.paperGrainTex },
         uPaperGrainTex: { value: this.paperGrainTex },
         uDepthTex: { value: lDepthTex },
-        uDepthInkTex: { value: depthInkTex },
-        uDepthColorTex: { value: depthColorTex },
+        uDepthM1Tex: { value: depthM1Tex },
+        uDepthM2Tex: { value: depthM2Tex },
+        uDepthM3Tex: { value: depthM3Tex },
+        uDepthSource: { value: 0 },
+        uFusionWeights: { value: new THREE.Vector3(0.30, 0.15, 0.55) },
         uNormalTex: { value: normalTex },
         uWaterMaskTex: { value: waterTex },
         uSynthMaskTex: { value: synthTex },
@@ -779,6 +788,52 @@ export class GuofengSceneEngine {
 
   setControlGroup(group) {
     this.state.controlGroup = group;
+  }
+
+  setDepthSource(src) {
+    this.state.depthSource = src;
+  }
+
+  setFusionWeights(w1, w2, w3) {
+    this.state.fusionWeights = { w1, w2, w3 };
+  }
+
+  /** Map a normalized screen point (0..1, 0..1) into global scroll normalized UV (0..1, 0..1) for scribble brush. */
+  screenToScrollUv(sx, sy) {
+    const { visW, visH } = this.getPanBounds(this.camCurrent.zoom);
+    const wx = this.camCurrent.panX + (sx - 0.5) * visW;
+    const wy = this.camCurrent.panY + (0.5 - sy) * visH;
+    return {
+      x: THREE.MathUtils.clamp(wx / this.planeW + 0.5, 0.0, 1.0),
+      y: THREE.MathUtils.clamp(0.5 - wy / this.planeH, 0.0, 1.0),
+    };
+  }
+
+  /** Reload updated depth & normal textures across all loaded zones right after scribble propagation (< 1s). */
+  async reloadBakedDepthTextures() {
+    this._cacheBust = `?v=${Date.now()}`;
+    const promises = [];
+    for (const z of this.zones) {
+      if (z.status === "unloaded" || z.status === "loading-base") continue;
+      const zBase = `${this.baseUrl}/zones/${z.def.id}`;
+      const u = (f) => `${zBase}/${f}${this._cacheBust}`;
+      promises.push(
+        Promise.all([
+          this._loadTexture(u(z.def.assets.depth), false),
+          this._loadTexture(u(z.def.assets.normal), false),
+        ]).then(([newDepth, newNorm]) => {
+          if (z.baselineMesh) {
+            z.baselineMesh.material.uniforms.uDepthTex.value = newDepth;
+            z.baselineMesh.material.uniforms.uNormalTex.value = newNorm;
+          }
+          z.layerMeshes.forEach((m) => {
+            m.material.uniforms.uNormalTex.value = newNorm;
+          });
+          z.baseTextures.push(newDepth, newNorm);
+        })
+      );
+    }
+    await Promise.all(promises);
   }
 
   setSplitEnabled(enabled) {
@@ -1007,10 +1062,16 @@ export class GuofengSceneEngine {
     ctx.stroke();
   }
 
-  _updateUniformsForPass(groupName, viewMode, splitEnabled, clipSide) {
+  _updateUniformsForPass(groupName, viewMode, depthSource, splitEnabled, clipSide) {
     const zoomBoost = THREE.MathUtils.clamp((this.camCurrent.zoom - 1.1) / 1.6, 0.0, 1.0);
-    const useBaseline = groupName === "baseline" || viewMode === 1;
+    // When comparing individual depth methods (depthSource > 0) in 2D depth views or single-mesh mode,
+    // use baseline mesh so the entire continuous depth map renders cleanly without layer seams!
+    const useBaseline =
+      groupName === "baseline" ||
+      viewMode === 1 ||
+      ((viewMode === 2 || viewMode === 3) && depthSource >= 0);
 
+    const fw = this.state.fusionWeights;
     for (const z of this.zones) {
       if (z.status !== "base" && z.status !== "loading-uhd" && z.status !== "uhd") continue;
       const apply = (mesh, isBaseline) => {
@@ -1020,6 +1081,8 @@ export class GuofengSceneEngine {
         u.uReliefProgress.value = viewMode === 1 ? 0.0 : this.state.reliefProgress;
         u.uExplodeOffset.value = this.state.explode;
         u.uViewMode.value = viewMode;
+        u.uDepthSource.value = depthSource;
+        u.uFusionWeights.value.set(fw.w1, fw.w2, fw.w3);
         u.uEnableSrBoost.value = this.state.enableSrBoost && groupName === "ours" ? 1.0 : 0.0;
         u.uUhdLoaded.value = z.uhdBlend;
         u.uZoomBoost.value = zoomBoost;
@@ -1043,8 +1106,8 @@ export class GuofengSceneEngine {
     return useBaseline;
   }
 
-  _renderPass(groupName, viewMode, splitEnabled, clipSide) {
-    const useBaseline = this._updateUniformsForPass(groupName, viewMode, splitEnabled, clipSide);
+  _renderPass(groupName, viewMode, depthSource, splitEnabled, clipSide) {
+    const useBaseline = this._updateUniformsForPass(groupName, viewMode, depthSource, splitEnabled, clipSide);
     const showAtmosphere = viewMode === 0 && !useBaseline;
 
     // 1. Lightweight overview backdrop ONLY while a visible zone is still loading
@@ -1096,11 +1159,13 @@ export class GuofengSceneEngine {
   _renderAllPasses() {
     this.renderer.clear();
     if (!this.state.splitEnabled) {
-      this._renderPass(this.state.controlGroup, this.state.viewMode, false, 0.0);
+      this._renderPass(this.state.controlGroup, this.state.viewMode, this.state.depthSource, false, 0.0);
     } else {
-      this._renderPass(this.state.leftConfig.group, this.state.leftConfig.viewMode, true, -1.0);
+      const ld = this.state.leftConfig.depthSource ?? this.state.depthSource;
+      const rd = this.state.rightConfig.depthSource ?? this.state.depthSource;
+      this._renderPass(this.state.leftConfig.group, this.state.leftConfig.viewMode, ld, true, -1.0);
       this.renderer.clearDepth();
-      this._renderPass(this.state.rightConfig.group, this.state.rightConfig.viewMode, true, 1.0);
+      this._renderPass(this.state.rightConfig.group, this.state.rightConfig.viewMode, rd, true, 1.0);
     }
   }
 

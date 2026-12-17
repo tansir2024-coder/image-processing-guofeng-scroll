@@ -79,19 +79,32 @@ def main() -> None:
             page.screenshot(path=str(OUT_DIR / "03_qianli_exploded_3d.png"))
             print("Saved 03_qianli_exploded_3d.png")
 
-            # 4. Split-Screen Comparison: Baseline Single Mesh (Left) vs Ours Layered (Right) at +20 deg
+            # 4. Split-Screen Depth Method Comparison: M1 ViT (Left) vs M2 DepthPro (Right) in Ink Depth!
             page.evaluate("""() => {
                 const eng = window.__guofengEngine;
                 eng.setExplode(0.0);
-                eng.setCameraTarget({ yaw: 0.34, pitch: 0.04, zoom: 1.45 });
-                eng.setLeftConfig({ group: 'baseline', viewMode: 0 });
-                eng.setRightConfig({ group: 'ours', viewMode: 0 });
+                eng.panToNormalized(0.56, 0.50);
+                eng.setCameraTarget({ yaw: 0.0, pitch: 0.0, zoom: 1.55 });
+                eng.setLeftConfig({ group: 'ours', viewMode: 2, depthSource: 1 });
+                eng.setRightConfig({ group: 'ours', viewMode: 2, depthSource: 2 });
                 eng.setSplitX(0.5);
                 eng.setSplitEnabled(true);
             }""")
-            page.wait_for_timeout(1500)
-            page.screenshot(path=str(OUT_DIR / "04_qianli_split_ablation.png"))
-            print("Saved 04_qianli_split_ablation.png")
+            page.wait_for_timeout(1400)
+            page.screenshot(path=str(OUT_DIR / "04_compare_m1_vit_vs_m2_depthpro.png"))
+            print("Saved 04_compare_m1_vit_vs_m2_depthpro.png")
+
+            # 4b. Split-Screen: M2 DepthPro (Left) vs M3 SAM Semantic (Right) in Ink Depth!
+            page.evaluate("""() => {
+                const eng = window.__guofengEngine;
+                eng.setLeftConfig({ group: 'ours', viewMode: 2, depthSource: 2 });
+                eng.setRightConfig({ group: 'ours', viewMode: 2, depthSource: 3 });
+                eng.setSplitX(0.5);
+                eng.setSplitEnabled(true);
+            }""")
+            page.wait_for_timeout(800)
+            page.screenshot(path=str(OUT_DIR / "04b_compare_m2_depthpro_vs_m3_sam.png"))
+            print("Saved 04b_compare_m2_depthpro_vs_m3_sam.png")
 
             # 5. Switch to 溪山行旅图 (Tall monumental scroll) + angled parallax view
             page.evaluate("() => window.__guofengEngine.setSplitEnabled(false)")

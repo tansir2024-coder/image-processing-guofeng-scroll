@@ -131,18 +131,27 @@ minimapTrack.addEventListener("pointermove", (e) => {
 minimapTrack.addEventListener("pointerup", () => (scrubbingMap = false));
 
 // ---- Helper Labels ----
-const MODE_NAMES = ["3D 立体", "原画平面", "水墨深度图", "伪彩深度图", "补全高亮"];
+const MODE_NAMES = ["3D 立体", "原画平面", "水墨深度", "伪彩深度", "补全高亮"];
+const DSRC_NAMES = ["烘焙融合", "法1·ViT", "法2·DepthPro", "法3·SAM语义", "三法实时融合"];
 const GROUP_NAMES = {
-  ours: "完整方案 (LaMa+分区超清)",
-  traditional: "对照B · 传统修补",
-  baseline: "对照A · 单层无补全",
+  ours: "完整方案",
+  traditional: "对照B·传统修补",
+  baseline: "对照A·单层无补全",
 };
 
 function updateSplitLabels() {
-  const l = engine.state.leftConfig;
-  const r = engine.state.rightConfig;
-  splitLabelLeft.textContent = l.viewMode === 0 ? GROUP_NAMES[l.group] : MODE_NAMES[l.viewMode];
-  splitLabelRight.textContent = r.viewMode === 0 ? GROUP_NAMES[r.group] : MODE_NAMES[r.viewMode];
+  const fmt = (cfg) => {
+    const ds = cfg.depthSource ?? 0;
+    if (cfg.viewMode === 2 || cfg.viewMode === 3) {
+      return `${DSRC_NAMES[ds]} · ${MODE_NAMES[cfg.viewMode]}`;
+    }
+    if (cfg.viewMode === 0 && ds > 0) {
+      return `${DSRC_NAMES[ds]} (3D)`;
+    }
+    return cfg.viewMode === 0 ? GROUP_NAMES[cfg.group] : MODE_NAMES[cfg.viewMode];
+  };
+  splitLabelLeft.textContent = fmt(engine.state.leftConfig);
+  splitLabelRight.textContent = fmt(engine.state.rightConfig);
 }
 
 // ---- Scroll Unfurl Opening Animation ----
@@ -285,9 +294,135 @@ $("group-btns").addEventListener("click", (e) => {
 });
 
 function parsePresetVal(val) {
-  const [group, viewStr] = val.split(":");
-  return { group, viewMode: parseInt(viewStr, 10) };
+  const parts = val.split(":");
+  return {
+    group: parts[0] || "ours",
+    viewMode: parseInt(parts[1] || "0", 10),
+    depthSource: parseInt(parts[2] || "0", 10),
+  };
 }
+
+// ---- 3-Method Depth Switching & Real-Time GPU Weight Fusion ----
+function setDepthSourceUI(dsrc) {
+  engine.setDepthSource(dsrc);
+  document.querySelectorAll("#depth-method-btns button").forEach((b) => {
+    b.classList.toggle("active", parseInt(b.dataset.dsrc, 10) === dsrc);
+  });
+}
+
+$("depth-method-btns").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-dsrc]");
+  if (!btn) return;
+  setDepthSourceUI(parseInt(btn.dataset.dsrc, 10));
+});
+
+function syncFusionSliders() {
+  const w1 = parseFloat($("rng-w1").value);
+  const w2 = parseFloat($("rng-w2").value);
+  const w3 = parseFloat($("rng-w3").value);
+  const s = Math.max(1e-4, w1 + w2 + w3);
+  $("val-w1").textContent = `${Math.round((w1 / s) * 100)}%`;
+  $("val-w2").textContent = `${Math.round((w2 / s) * 100)}%`;
+  $("val-w3").textContent = `${Math.round((w3 / s) * 100)}%`;
+  engine.setFusionWeights(w1, w2, w3);
+  setDepthSourceUI(4); // Switch live to GPU weighted fusion!
+}
+["rng-w1", "rng-w2", "rng-w3"].forEach((id) => $(id).addEventListener("input", syncFusionSliders));
+
+// ---- Route 3b: Interactive Sparse Scribble Depth Brush ----
+const scribbleCanvas = $("scribble-canvas");
+const scribbleCtx = scribbleCanvas.getContext("2d");
+let scribbleActive = false;
+let brushDepth = 0.90;
+let scribblePoints = [];
+
+function resizeScribbleCanvas() {
+  scribbleCanvas.width = scribbleCanvas.clientWidth || window.innerWidth;
+  scribbleCanvas.height = scribbleCanvas.clientHeight || window.innerHeight;
+}
+window.addEventListener("resize", resizeScribbleCanvas);
+
+function drawScribbleOverlay(clientX, clientY, targetDepth) {
+  const rect = scribbleCanvas.getBoundingClientRect();
+  const x = clientX - rect.left;
+  const y = clientY - rect.top;
+  const color =
+    targetDepth >= 0.75
+      ? "rgba(235, 92, 74, 0.72)"
+      : targetDepth >= 0.35
+      ? "rgba(238, 198, 104, 0.72)"
+      : "rgba(96, 186, 178, 0.72)";
+  scribbleCtx.fillStyle = color;
+  scribbleCtx.beginPath();
+  scribbleCtx.arc(x, y, 13, 0, Math.PI * 2);
+  scribbleCtx.fill();
+}
+
+$("chk-scribble").addEventListener("change", (e) => {
+  scribbleActive = e.target.checked;
+  $("scribble-tools").classList.toggle("hidden", !scribbleActive);
+  scribbleCanvas.classList.toggle("hidden", !scribbleActive);
+  if (scribbleActive) resizeScribbleCanvas();
+});
+
+$("brush-level-btns").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-bdepth]");
+  if (!btn) return;
+  document.querySelectorAll("#brush-level-btns button").forEach((b) => b.classList.remove("active"));
+  btn.classList.add("active");
+  brushDepth = parseFloat(btn.dataset.bdepth);
+});
+
+let paintingBrush = false;
+function recordBrushStroke(e) {
+  const rect = scribbleCanvas.getBoundingClientRect();
+  const sx = (e.clientX - rect.left) / rect.width;
+  const sy = (e.clientY - rect.top) / rect.height;
+  const uv = engine.screenToScrollUv(sx, sy);
+  scribblePoints.push({ x: uv.x, y: uv.y, radius: 0.035, targetDepth: brushDepth });
+  drawScribbleOverlay(e.clientX, e.clientY, brushDepth);
+  $("scribble-status").textContent = `已采集 ${scribblePoints.length} 笔深度引导，点击「应用笔刷传播」生效`;
+}
+
+scribbleCanvas.addEventListener("pointerdown", (e) => {
+  if (!scribbleActive) return;
+  paintingBrush = true;
+  scribbleCanvas.setPointerCapture(e.pointerId);
+  recordBrushStroke(e);
+});
+scribbleCanvas.addEventListener("pointermove", (e) => {
+  if (!paintingBrush) return;
+  recordBrushStroke(e);
+});
+scribbleCanvas.addEventListener("pointerup", () => (paintingBrush = false));
+
+$("btn-clear-scribble").addEventListener("click", () => {
+  scribblePoints = [];
+  scribbleCtx.clearRect(0, 0, scribbleCanvas.width, scribbleCanvas.height);
+  $("scribble-status").textContent = "已清除笔迹";
+});
+
+$("btn-apply-scribble").addEventListener("click", async () => {
+  if (!currentManifest) return;
+  $("scribble-status").textContent = "正在沿墨线边缘扩散重算深度...";
+  try {
+    const fw = engine.state.fusionWeights;
+    const res = await fetch(`/api/scenes/${currentManifest.id}/scribble-refine`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ scribbles: scribblePoints, w1: fw.w1, w2: fw.w2, w3: fw.w3 }),
+    });
+    if (!res.ok) throw new Error(await res.text());
+    const data = await res.json();
+    await engine.reloadBakedDepthTextures();
+    setDepthSourceUI(0); // Show newly baked scribble-refined depth!
+    scribblePoints = [];
+    scribbleCtx.clearRect(0, 0, scribbleCanvas.width, scribbleCanvas.height);
+    $("scribble-status").textContent = `传播完成 (${data.elapsedMs} ms，更新 ${data.updatedZones} 分区)！`;
+  } catch (err) {
+    $("scribble-status").textContent = `传播失败: ${err.message}`;
+  }
+});
 
 $("chk-split").addEventListener("change", (e) => {
   const on = e.target.checked;

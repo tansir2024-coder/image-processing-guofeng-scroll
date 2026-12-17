@@ -11,7 +11,11 @@
 ```text
 极高清古画输入（内置 3 幅博物馆公版真迹 / 支持自定义上传）
    │
-   ├─[1] 双尺度深度融合 ── Depth Anything V2 Large + PatchFusion（宏观滑窗仿射对齐 + 560×560 细尺度高频微深度迁移）
+   ├─[1] 三法解耦深度估计（pipeline/depth_methods/ 独立函数模块）
+   │    ├─ 方法1 estimate_depth_vit_patchfusion() : Depth-Anything-V2-Large 宏观+560px细尺度融合
+   │    ├─ 方法2 estimate_depth_depthpro()        : Apple Depth Pro 1536px 高频锐边范式（路线一）
+   │    ├─ 方法3 estimate_depth_semantic_sam()    : SAM 语义实例分割对象级层次精修（路线三）
+   │    └─ 融合  fuse_depth_methods()             : 多频加权融合 + 网页端 165FPS 实时权重调节 & 稀疏笔刷传播
    ├─[2] 国画散点透视优化 ─ 填洞古绢天空锁层 + 中远景非线性动态范围拉伸 + 小半径墨线精细引导滤波
    ├─[3] 5层分区与双掩码 ─ 重叠分区切片 + 区域吸附 5 层切分 + 打包「补全/锐利剪影/轮廓描边」RGB 掩码
    ├─[4] 遮挡联合补全 ──── LaMa（背景色彩 + 深度联合补全，扩展 64px 边界支持大角度）
@@ -19,8 +23,8 @@
    │                      └─ 对照组 B（传统方法）：分层 + OpenCV Telea / Navier-Stokes 修补
    └─[5] 分区超清细节 ──── 原生极高清细节保留 / Real-ESRGAN x2plus 超分 + 笔墨高频细节 + 宣纸肌理
            │
-           ▼ 导出 v2.5 分区资产包（overview 全局缩略图 + zones/zone_k 5层分区与超清贴图）
-   Three.js 视口流式渲染引擎（正常浏览防空洞 / 爆炸视图锐利剪影解耦 · 165 FPS）
+           ▼ 导出 v3 分区资产包（含 m1/m2/m3 三法独立深度 + 融合深度 + 5层分区与超清贴图）
+   Three.js 视口流式渲染引擎（三法实时卷帘对比 / 权重融合滑块 / 稀疏笔刷交互微调 · 165 FPS）
 ```
 
 ---

@@ -1,14 +1,19 @@
 /**
- * Custom GLSL shaders for Guofeng Scroll 3D v2 (Partitioned Ultra-HD Streaming):
- *  1. Multi-layer continuous curved surface shader with seamless zone overlap feathering,
- *     streamed UHD detail blending, Guided Alpha Matting, hole->ink growth, water ripples,
- *     normal-mapped relighting, contour pulse, and split-screen comparison.
- *  2. Inter-layer volumetric ink mist shader.
- *  3. Screen-space depth-aware Cinematic Bokeh DOF shader.
+ * Custom GLSL shaders for Guofeng Scroll 3D v3:
+ *  - Live 3-Method Depth Switching & GPU Multi-Weight Fusion at 165 FPS
+ *    (Method 1: ViT PatchFusion | Method 2: Apple Depth Pro | Method 3: SAM Semantic | Live Fusion)
+ *  - Decoupled Normal (64px dilated) vs Exploded (crisp silhouette + gold rim) Alpha
+ *  - Zero-overlap midpoint zone clipping, streamed UHD detail, water ripples, relighting, DOF
  */
 
 export const LAYER_VERTEX_SHADER = /* glsl */ `
 uniform sampler2D uDepthTex;
+uniform sampler2D uDepthM1Tex;
+uniform sampler2D uDepthM2Tex;
+uniform sampler2D uDepthM3Tex;
+uniform int uDepthSource;      // 0=BakedLayer, 1=M1_ViT, 2=M2_DepthPro, 3=M3_SAM, 4=LiveFusion
+uniform vec3 uFusionWeights;   // (w1, w2, w3)
+
 uniform float uDepthScale;
 uniform float uReliefProgress;
 uniform float uExplodeOffset;
@@ -21,15 +26,24 @@ varying float vDepth;
 varying float vWorldZ;
 varying vec4 vClipPos;
 
+float evalDepth(vec2 uv) {
+  if (uDepthSource == 0) return texture2D(uDepthTex, uv).r;
+  if (uDepthSource == 1) return texture2D(uDepthM1Tex, uv).r;
+  if (uDepthSource == 2) return texture2D(uDepthM2Tex, uv).r;
+  if (uDepthSource == 3) return texture2D(uDepthM3Tex, uv).r;
+  float d1 = texture2D(uDepthM1Tex, uv).r;
+  float d2 = texture2D(uDepthM2Tex, uv).r;
+  float d3 = texture2D(uDepthM3Tex, uv).r;
+  float ws = max(uFusionWeights.x + uFusionWeights.y + uFusionWeights.z, 1e-4);
+  return (uFusionWeights.x * d1 + uFusionWeights.y * d2 + uFusionWeights.z * d3) / ws;
+}
+
 void main() {
   vUv = uv;
-  float d = texture2D(uDepthTex, uv).r;
+  float d = evalDepth(uv);
   vDepth = d;
 
-  // Continuous 3D curved topography (each layer retains its real undulating relief)
   float reliefZ = (d - 0.5) * uDepthScale * uReliefProgress;
-
-  // Exploded 3D view separates layers smoothly along Z
   float centeredLayer = uLayerIndex - (uTotalLayers - 1.0) * 0.5;
   float explodeZ = (uIsBaseline > 0.5) ? 0.0 : (centeredLayer * uExplodeOffset);
 
@@ -51,30 +65,34 @@ uniform sampler2D uSrTex;
 uniform sampler2D uDetailHfTex;
 uniform sampler2D uPaperGrainTex;
 uniform sampler2D uDepthTex;
-uniform sampler2D uDepthInkTex;
-uniform sampler2D uDepthColorTex;
+uniform sampler2D uDepthM1Tex;
+uniform sampler2D uDepthM2Tex;
+uniform sampler2D uDepthM3Tex;
 uniform sampler2D uNormalTex;
 uniform sampler2D uWaterMaskTex;
 uniform sampler2D uSynthMaskTex;
 
-uniform vec4 uZoneFade;       // (fadeLeft, fadeRight, fadeTop, fadeBottom) in [0..0.5]
+uniform int uDepthSource;      // 0=BakedLayer, 1=M1_ViT, 2=M2_DepthPro, 3=M3_SAM, 4=LiveFusion
+uniform vec3 uFusionWeights;
+
+uniform vec4 uZoneFade;
 uniform float uTime;
 uniform float uExplodeOffset;
-uniform int uViewMode;        // 0=3D, 1=Original, 2=InkDepth, 3=ColorDepth, 4=SynthHighlight
+uniform int uViewMode;         // 0=3D, 1=Original, 2=InkDepth, 3=ColorDepth, 4=SynthHighlight
 uniform float uIsBaseline;
 uniform float uIsBackground;
 uniform float uEnableSrBoost;
-uniform float uUhdLoaded;     // 0..1 smooth fade-in once this zone's UHD texture finishes streaming
-uniform float uZoomBoost;     // 0..1 computed from camera magnification
-uniform float uInpaintReveal; // 0=occlusion hole, 1=fully synthesized LaMa ink growth
+uniform float uUhdLoaded;
+uniform float uZoomBoost;
+uniform float uInpaintReveal;
 uniform float uEnableWater;
 uniform float uEnableAerial;
-uniform int uLightingMode;    // 0=Natural, 1=DawnMist, 2=SunlitQinglv, 3=Dusk
+uniform int uLightingMode;
 uniform float uContourPulse;
 uniform float uInkWipe;
 uniform float uEnableSplit;
 uniform float uSplitX;
-uniform float uClipSide;      // -1=left, 1=right, 0=full
+uniform float uClipSide;
 
 varying vec2 vUv;
 varying float vDepth;
@@ -91,11 +109,48 @@ float noise2(vec2 p) {
   vec2 i = floor(p);
   vec2 f = fract(p);
   f = f * f * (3.0 - 2.0 * f);
-  float a = hash21(i);
-  float b = hash21(i + vec2(1.0, 0.0));
-  float c = hash21(i + vec2(0.0, 1.0));
-  float d = hash21(i + vec2(1.0, 1.0));
-  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+  return mix(
+    mix(hash21(i), hash21(i + vec2(1.0, 0.0)), f.x),
+    mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), f.x),
+    f.y
+  );
+}
+
+float evalLiveDepth(vec2 uv) {
+  if (uDepthSource == 0) return texture2D(uDepthTex, uv).r;
+  if (uDepthSource == 1) return texture2D(uDepthM1Tex, uv).r;
+  if (uDepthSource == 2) return texture2D(uDepthM2Tex, uv).r;
+  if (uDepthSource == 3) return texture2D(uDepthM3Tex, uv).r;
+  float d1 = texture2D(uDepthM1Tex, uv).r;
+  float d2 = texture2D(uDepthM2Tex, uv).r;
+  float d3 = texture2D(uDepthM3Tex, uv).r;
+  float ws = max(uFusionWeights.x + uFusionWeights.y + uFusionWeights.z, 1e-4);
+  return (uFusionWeights.x * d1 + uFusionWeights.y * d2 + uFusionWeights.z * d3) / ws;
+}
+
+// Analytical Turbo colormap for real-time GPU depth method comparison & live fusion
+vec3 turboColormap(float x) {
+  x = clamp(x, 0.0, 1.0);
+  const vec4 kRed = vec4(0.13572138, 4.61539260, -42.66032258, 132.13108234);
+  const vec4 kGreen = vec4(0.09140261, 2.19418839, 4.84296658, -14.18503333);
+  const vec4 kBlue = vec4(0.10667330, 12.64194608, -60.58204836, 110.36276771);
+  const vec2 kRed2 = vec2(-152.94239396, 59.28637943);
+  const vec2 kGreen2 = vec2(4.27729857, 2.82956604);
+  const vec2 kBlue2 = vec2(-89.90310912, 27.34824973);
+  vec4 v4 = vec4(1.0, x, x * x, x * x * x);
+  vec2 v2 = v4.zw * v4.z;
+  return clamp(vec3(
+    dot(v4, kRed) + dot(v2, kRed2),
+    dot(v4, kGreen) + dot(v2, kGreen2),
+    dot(v4, kBlue) + dot(v2, kBlue2)
+  ), 0.0, 1.0);
+}
+
+// Analytical Xuan-paper ink-wash depth palette
+vec3 inkDepthColor(float d) {
+  vec3 paper = vec3(0.925, 0.894, 0.827);
+  vec3 ink = vec3(0.102, 0.122, 0.141);
+  return mix(paper, ink, pow(clamp(d, 0.0, 1.0), 0.92));
 }
 
 void main() {
@@ -116,37 +171,30 @@ void main() {
 
   float alpha = (uIsBackground > 0.5) ? 1.0 : baseSample.a;
 
-  // Decoupled Exploded-View Crisp Silhouette:
-  // Normal browsing (uExplodeOffset ~= 0) uses full 64px dilated support for hole-free +/-24 deg orbit;
-  // Exploded View (uExplodeOffset > 0) tightens foreground layers to their razor-sharp original silhouette
-  // so zero blurry overhang fog floats in mid-air!
+  // Decoupled Exploded-View crisp silhouette
   float explodeT = smoothstep(0.01, 0.12, uExplodeOffset);
   if (uIsBackground < 0.5 && uIsBaseline < 0.5 && explodeT > 0.001) {
     float sharpVis = smoothstep(0.18, 0.66, crispVis);
     alpha = mix(alpha, sharpVis, explodeT);
   }
 
-  // Seamless zero-overlap midpoint clip across partitioned scroll zones:
-  // Each zone was preprocessed with full overlap context (LaMa + Guided Filter),
-  // so clipping cleanly at the exact midpoint of each overlap band guarantees
-  // ZERO Z-fighting, ZERO double alpha blending, and invisible zone seams!
-  if (uZoneFade.x > 0.001 && vUv.x < uZoneFade.x * 0.5) discard;
-  if (uZoneFade.y > 0.001 && vUv.x > 1.0 - uZoneFade.y * 0.5) discard;
-  if (uZoneFade.z > 0.001 && (1.0 - vUv.y) < uZoneFade.z * 0.5) discard;
-  if (uZoneFade.w > 0.001 && vUv.y < uZoneFade.w * 0.5) discard;
+  // Seamless midpoint clip across partitioned scroll zones (0.0015 subpixel guard prevents 1px hairline gaps)
+  if (uZoneFade.x > 0.001 && vUv.x < uZoneFade.x * 0.5 - 0.0015) discard;
+  if (uZoneFade.y > 0.001 && vUv.x > 1.0 - uZoneFade.y * 0.5 + 0.0015) discard;
+  if (uZoneFade.z > 0.001 && (1.0 - vUv.y) < uZoneFade.z * 0.5 - 0.0015) discard;
+  if (uZoneFade.w > 0.001 && vUv.y < uZoneFade.w * 0.5 - 0.0015) discard;
 
   if (alpha < 0.015) discard;
 
   vec3 col = baseSample.rgb;
+  float liveD = evalLiveDepth(vUv);
 
-  // ---- Dynamic Zoom Detail Enhancement (Streamed UHD + High-Freq Ink + Xuan Paper Grain) ----
+  // ---- Dynamic Zoom Detail Enhancement ----
   if (uEnableSrBoost > 0.5 && uUhdLoaded > 0.01 && uViewMode == 0) {
     float detailStrength = clamp(0.28 + 0.72 * uZoomBoost, 0.0, 1.0) * uUhdLoaded;
     vec3 srCol = texture2D(uSrTex, vUv).rgb;
     vec3 hf = (texture2D(uDetailHfTex, vUv).rgb - 0.5) * 1.15;
     float paper = (texture2D(uPaperGrainTex, vUv * 6.0).r - 0.5) * 0.055;
-
-    // Apply UHD scan detail on authentic visible pixels while preserving LaMa synthesized occluded regions
     float visWeight = 1.0 - smoothstep(0.12, 0.58, synth);
     vec3 enhanced = mix(col, srCol, detailStrength * 0.88 * visWeight);
     enhanced += hf * (uZoomBoost * 0.28 * uUhdLoaded);
@@ -154,7 +202,7 @@ void main() {
     col = clamp(enhanced, 0.0, 1.0);
   }
 
-  // ---- Calm Water Micro-Ripple Shimmer ----
+  // ---- Water Micro-Ripple Shimmer ----
   if (uEnableWater > 0.5 && uViewMode == 0) {
     float water = texture2D(uWaterMaskTex, vUv).r;
     if (water > 0.05) {
@@ -176,14 +224,14 @@ void main() {
       vec3 lightDir = normalize(vec3(-0.45, 0.55, 0.72));
       float ndl = max(dot(n, lightDir), 0.0);
       col *= mix(vec3(0.86, 0.91, 0.96), vec3(1.06, 1.05, 1.01), ndl);
-      col = mix(col, vec3(0.84, 0.86, 0.82), (1.0 - vDepth) * 0.14);
+      col = mix(col, vec3(0.84, 0.86, 0.82), (1.0 - liveD) * 0.14);
     } else if (uLightingMode == 2) {
       float angle = uTime * 0.24;
       vec3 lightDir = normalize(vec3(0.65 * cos(angle), 0.52, 0.60));
       float ndl = max(dot(n, lightDir), 0.0);
       float rim = pow(1.0 - max(n.z, 0.0), 2.3) * 0.24;
       col *= mix(vec3(0.89, 0.86, 0.82), vec3(1.15, 1.09, 0.96), ndl);
-      col += vec3(0.95, 0.78, 0.42) * rim * (0.4 + 0.6 * vDepth);
+      col += vec3(0.95, 0.78, 0.42) * rim * (0.4 + 0.6 * liveD);
     } else if (uLightingMode == 3) {
       vec3 lightDir = normalize(vec3(0.75, 0.22, 0.52));
       float ndl = max(dot(n, lightDir), 0.0);
@@ -193,9 +241,8 @@ void main() {
 
   // ---- Subtle Aerial Perspective ----
   if (uEnableAerial > 0.5 && uViewMode == 0) {
-    float farness = pow(clamp(1.0 - vDepth, 0.0, 1.0), 1.8);
-    vec3 mistTint = vec3(0.82, 0.77, 0.66);
-    col = mix(col, mistTint, farness * 0.16);
+    float farness = pow(clamp(1.0 - liveD, 0.0, 1.0), 1.8);
+    col = mix(col, vec3(0.82, 0.77, 0.66), farness * 0.16);
   }
 
   // ---- Exploded View: Occlusion Hole -> LaMa Ink Growth Reveal ----
@@ -208,17 +255,16 @@ void main() {
     col = mix(holeCol, col, grown) + vec3(0.86, 0.58, 0.28) * frontier * 0.72;
   }
 
-  // Subtle museum glass-layer contour rim when layers are exploded apart
+  // Subtle museum glass-layer contour rim when exploded
   if (uIsBackground < 0.5 && uIsBaseline < 0.5 && explodeT > 0.05 && uViewMode == 0) {
-    vec3 rimCol = vec3(0.86, 0.76, 0.52);
-    col = mix(col, rimCol, silRim * explodeT * 0.26);
+    col = mix(col, vec3(0.86, 0.76, 0.52), silRim * explodeT * 0.26);
   }
 
-  // ---- View Mode Overrides ----
+  // ---- View Mode Overrides (Live GPU Depth Colormaps for Instant 3-Method Comparison!) ----
   if (uViewMode == 2) {
-    col = texture2D(uDepthInkTex, vUv).rgb;
+    col = inkDepthColor(liveD);
   } else if (uViewMode == 3) {
-    col = texture2D(uDepthColorTex, vUv).rgb;
+    col = turboColormap(liveD);
   } else if (uViewMode == 4) {
     float luma = dot(col, vec3(0.299, 0.587, 0.114));
     vec3 muted = mix(vec3(luma * 0.85), col, 0.35);
@@ -226,13 +272,13 @@ void main() {
     col = mix(muted, highlight, smoothstep(0.08, 0.55, synth) * 0.88);
   }
 
-  // ---- Topographic Depth Contour Scan Wave ----
+  // ---- Depth Contour Scan Wave ----
   if (uContourPulse > -0.15 && uContourPulse < 1.25) {
-    float waveDist = abs(vDepth - uContourPulse);
+    float waveDist = abs(liveD - uContourPulse);
     float band = exp(-pow(waveDist / 0.11, 2.0));
-    float contourLines = abs(fract(vDepth * 22.0) - 0.5);
+    float contourLines = abs(fract(liveD * 22.0) - 0.5);
     float lineMask = 1.0 - smoothstep(0.015, 0.065, contourLines);
-    vec3 goldCyan = mix(vec3(0.45, 0.82, 0.76), vec3(0.96, 0.80, 0.45), vDepth);
+    vec3 goldCyan = mix(vec3(0.45, 0.82, 0.76), vec3(0.96, 0.80, 0.45), liveD);
     col += goldCyan * band * (0.14 + 0.70 * lineMask);
   }
 
@@ -260,46 +306,25 @@ void main() {
 
 export const MIST_FRAGMENT_SHADER = /* glsl */ `
 precision mediump float;
-
 uniform float uTime;
 uniform float uOpacity;
 uniform float uSeed;
 uniform vec3 uColor;
-
 varying vec2 vUv;
 
-float hash(vec2 p) {
-  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
-}
-
+float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123); }
 float noise(vec2 p) {
-  vec2 i = floor(p);
-  vec2 f = fract(p);
-  f = f * f * (3.0 - 2.0 * f);
-  return mix(
-    mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),
-    mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x),
-    f.y
-  );
+  vec2 i = floor(p); vec2 f = fract(p); f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x), mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y);
 }
-
 float fbm(vec2 p) {
-  float v = 0.0;
-  float a = 0.5;
-  for (int i = 0; i < 4; i++) {
-    v += a * noise(p);
-    p *= 2.04;
-    a *= 0.5;
-  }
+  float v = 0.0; float a = 0.5;
+  for (int i = 0; i < 4; i++) { v += a * noise(p); p *= 2.04; a *= 0.5; }
   return v;
 }
-
 void main() {
   vec2 flow = vec2(vUv.x * 4.2 - uTime * (0.018 + uSeed * 0.006), vUv.y * 2.4 + uSeed * 3.1);
-  float n1 = fbm(flow);
-  float n2 = fbm(flow * 1.7 + vec2(uTime * 0.010, -uTime * 0.007));
-  float mist = smoothstep(0.42, 0.84, n1 * 0.65 + n2 * 0.35);
-
+  float mist = smoothstep(0.42, 0.84, fbm(flow) * 0.65 + fbm(flow * 1.7 + vec2(uTime * 0.010, -uTime * 0.007)) * 0.35);
   float horizFade = smoothstep(0.0, 0.14, vUv.x) * smoothstep(1.0, 0.86, vUv.x);
   float vertFade = smoothstep(0.08, 0.36, vUv.y) * smoothstep(0.94, 0.42, vUv.y);
   float a = mist * horizFade * vertFade * uOpacity;
@@ -318,7 +343,6 @@ void main() {
 
 export const DOF_FRAGMENT_SHADER = /* glsl */ `
 precision highp float;
-
 uniform sampler2D uColorTex;
 uniform sampler2D uDepthTex;
 uniform vec2 uTexelSize;
@@ -326,37 +350,25 @@ uniform float uFocusDepth;
 uniform float uAperture;
 uniform float uCameraNear;
 uniform float uCameraFar;
-
 varying vec2 vUv;
 
 float linearizeDepth(float z) {
   float ndc = z * 2.0 - 1.0;
   return (2.0 * uCameraNear * uCameraFar) / (uCameraFar + uCameraNear - ndc * (uCameraFar - uCameraNear));
 }
-
 void main() {
   vec4 center = texture2D(uColorTex, vUv);
-  if (uAperture <= 0.001) {
-    gl_FragColor = center;
-    return;
-  }
-  float rawD = texture2D(uDepthTex, vUv).r;
-  float linD = linearizeDepth(rawD);
-  float normD = clamp((linD - 0.8) / 4.2, 0.0, 1.0);
+  if (uAperture <= 0.001) { gl_FragColor = center; return; }
+  float normD = clamp((linearizeDepth(texture2D(uDepthTex, vUv).r) - 0.8) / 4.2, 0.0, 1.0);
   float coc = clamp(abs(normD - uFocusDepth) * uAperture * 8.5, 0.0, 6.0);
-  if (coc < 0.25) {
-    gl_FragColor = center;
-    return;
-  }
-  vec3 acc = center.rgb;
-  float wSum = 1.0;
+  if (coc < 0.25) { gl_FragColor = center; return; }
+  vec3 acc = center.rgb; float wSum = 1.0;
   const float GOLDEN = 2.39996323;
   for (int i = 1; i <= 12; i++) {
     float fi = float(i);
     float r = sqrt(fi / 12.0) * coc;
     float ang = fi * GOLDEN;
-    vec2 offset = vec2(cos(ang), sin(ang)) * r * uTexelSize;
-    acc += texture2D(uColorTex, clamp(vUv + offset, 0.001, 0.999)).rgb;
+    acc += texture2D(uColorTex, clamp(vUv + vec2(cos(ang), sin(ang)) * r * uTexelSize, 0.001, 0.999)).rgb;
     wSum += 1.0;
   }
   gl_FragColor = vec4(acc / wSum, center.a);

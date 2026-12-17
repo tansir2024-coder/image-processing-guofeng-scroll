@@ -20,7 +20,7 @@ from pydantic import BaseModel
 import torch
 
 from pipeline.config import ASSETS_DIR, PROJECT_ROOT, SCENES_DIR, PipelineConfig
-from pipeline.runner import run_pipeline
+from pipeline.runner import apply_scribbles_to_scene, run_pipeline
 from pipeline.superres import DetailEnhancer
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -52,6 +52,20 @@ _roi_enhancer: Optional[DetailEnhancer] = None
 class RoiRequest(BaseModel):
     imageBase64: str
     scale: int = 2
+
+
+class ScribbleItem(BaseModel):
+    x: float
+    y: float
+    radius: float = 0.03
+    targetDepth: float = 0.5
+
+
+class ScribbleRefineRequest(BaseModel):
+    scribbles: list[ScribbleItem] = []
+    w1: float = 0.30
+    w2: float = 0.40
+    w3: float = 0.30
 
 
 def _slugify(name: str) -> str:
@@ -275,6 +289,18 @@ def enhance_roi(req: RoiRequest) -> Dict:
         "backend": backend,
         "elapsedMs": elapsed_ms,
     }
+
+
+@app.post("/api/scenes/{scene_id}/scribble-refine")
+def scribble_refine(scene_id: str, req: ScribbleRefineRequest) -> Dict:
+    """
+    Route 3b: Fast (< 1s) sparse brush edge-aware depth refinement & fusion baking.
+    """
+    scene_dir = SCENES_DIR / scene_id
+    if not (scene_dir / "manifest.json").exists():
+        raise HTTPException(status_code=404, detail="Scene not found")
+    scribbles = [s.model_dump() for s in req.scribbles]
+    return apply_scribbles_to_scene(scene_dir, scribbles, weights=(req.w1, req.w2, req.w3))
 
 
 # Optional static mount for built frontend (single-command production serving)

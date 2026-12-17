@@ -68,6 +68,9 @@
         <!-- Guofeng Circular Magnifier Loupe -->
         <canvas id="loupe-canvas" class="loupe-canvas hidden" width="240" height="240"></canvas>
 
+        <!-- Route 3b: Interactive Sparse Brush Overlay Canvas -->
+        <canvas id="scribble-canvas" class="scribble-canvas hidden"></canvas>
+
         <!-- Interactive Scroll Minimap + Partitioned Zone Streaming HUD -->
         <div id="minimap-dock" class="minimap-dock ui-chrome hidden">
           <div class="minimap-header">
@@ -111,7 +114,52 @@
             </div>
           </section>
 
-          <!-- 2. Ablation & Split Comparison -->
+          <!-- 2. 3-Method Depth Comparison, Live Fusion & Interactive Scribble Brush -->
+          <section class="panel-sec">
+            <h3>三法深度对比与实时融合</h3>
+            <div class="btn-grid cols-2" id="depth-method-btns">
+              <button class="chip active" data-dsrc="0">烘焙融合(默认)</button>
+              <button class="chip" data-dsrc="4">实时三法融合</button>
+              <button class="chip" data-dsrc="1">法1 · ViT双尺度</button>
+              <button class="chip" data-dsrc="2">法2 · DepthPro</button>
+              <button class="chip span-2" data-dsrc="3">法3 · SAM 语义实例分层</button>
+            </div>
+            <div class="slider-row">
+              <span>法1 ViT</span>
+              <input type="range" id="rng-w1" min="0" max="1" step="0.02" value="0.30" />
+              <em id="val-w1">30%</em>
+            </div>
+            <div class="slider-row">
+              <span>法2 Pro</span>
+              <input type="range" id="rng-w2" min="0" max="1" step="0.02" value="0.15" />
+              <em id="val-w2">15%</em>
+            </div>
+            <div class="slider-row">
+              <span>法3 SAM</span>
+              <input type="range" id="rng-w3" min="0" max="1" step="0.02" value="0.55" />
+              <em id="val-w3">55%</em>
+            </div>
+            <div class="scribble-box">
+              <label class="toggle-row">
+                <span>🖌️ 稀疏笔刷交互微调（路线三）</span>
+                <input type="checkbox" id="chk-scribble" />
+              </label>
+              <div id="scribble-tools" class="scribble-tools hidden">
+                <div class="btn-grid cols-3" id="brush-level-btns">
+                  <button class="chip active" data-bdepth="0.90">近景 +</button>
+                  <button class="chip" data-bdepth="0.55">中景</button>
+                  <button class="chip" data-bdepth="0.12">远景 -</button>
+                </div>
+                <div class="btn-grid cols-2" style="margin-top:6px;">
+                  <button id="btn-apply-scribble" class="gf-btn accent">应用笔刷传播</button>
+                  <button id="btn-clear-scribble" class="gf-btn">清除笔迹</button>
+                </div>
+                <p id="scribble-status" class="scribble-status">在画布上点涂目标山峰/屋宇，边缘自动吸附传播</p>
+              </div>
+            </div>
+          </section>
+
+          <!-- 3. Ablation & Split Comparison -->
           <section class="panel-sec">
             <h3>实验对照组 & 卷帘对比</h3>
             <div class="btn-grid cols-3" id="group-btns">
@@ -129,21 +177,27 @@
               <div class="sel-pair">
                 <span>左侧</span>
                 <select id="sel-left" class="gf-select sm">
-                  <option value="baseline:0" selected>对照A · 单层无补全</option>
-                  <option value="traditional:0">对照B · 传统修补</option>
-                  <option value="ours:1">原画平面</option>
-                  <option value="ours:2">水墨深度图</option>
-                  <option value="ours:3">伪彩深度图</option>
-                  <option value="ours:4">补全区域高亮</option>
+                  <option value="ours:2:1" selected>法1 · ViT 水墨深度</option>
+                  <option value="ours:2:2">法2 · DepthPro 水墨深度</option>
+                  <option value="ours:2:3">法3 · SAM语义 水墨深度</option>
+                  <option value="ours:2:4">三法实时融合 水墨深度</option>
+                  <option value="baseline:0:0">对照A · 单层无补全(3D)</option>
+                  <option value="traditional:0:0">对照B · 传统修补(3D)</option>
+                  <option value="ours:1:0">原画平面</option>
+                  <option value="ours:3:1">法1 · ViT 伪彩深度</option>
+                  <option value="ours:3:2">法2 · DepthPro 伪彩深度</option>
+                  <option value="ours:3:3">法3 · SAM 伪彩深度</option>
                 </select>
               </div>
               <div class="sel-pair">
                 <span>右侧</span>
                 <select id="sel-right" class="gf-select sm">
-                  <option value="ours:0" selected>完整方案 (LaMa+分区超清)</option>
-                  <option value="traditional:0">对照B · 传统修补</option>
-                  <option value="ours:2">水墨深度图</option>
-                  <option value="ours:3">伪彩深度图</option>
+                  <option value="ours:2:4" selected>三法实时融合 水墨深度</option>
+                  <option value="ours:2:2">法2 · DepthPro 水墨深度</option>
+                  <option value="ours:2:3">法3 · SAM语义 水墨深度</option>
+                  <option value="ours:0:0">完整方案 (3D 立体)</option>
+                  <option value="ours:0:4">三法实时融合 (3D 立体)</option>
+                  <option value="ours:3:4">三法实时融合 伪彩深度</option>
                 </select>
               </div>
             </div>
