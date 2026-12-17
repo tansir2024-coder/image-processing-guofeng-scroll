@@ -59,6 +59,7 @@ uniform sampler2D uSynthMaskTex;
 
 uniform vec4 uZoneFade;       // (fadeLeft, fadeRight, fadeTop, fadeBottom) in [0..0.5]
 uniform float uTime;
+uniform float uExplodeOffset;
 uniform int uViewMode;        // 0=3D, 1=Original, 2=InkDepth, 3=ColorDepth, 4=SynthHighlight
 uniform float uIsBaseline;
 uniform float uIsBackground;
@@ -108,7 +109,22 @@ void main() {
   }
 
   vec4 baseSample = texture2D(uColorTex, vUv);
+  vec3 maskInfo = texture2D(uSynthMaskTex, vUv).rgb;
+  float synth = maskInfo.r;
+  float crispVis = maskInfo.g;
+  float silRim = maskInfo.b;
+
   float alpha = (uIsBackground > 0.5) ? 1.0 : baseSample.a;
+
+  // Decoupled Exploded-View Crisp Silhouette:
+  // Normal browsing (uExplodeOffset ~= 0) uses full 64px dilated support for hole-free +/-24 deg orbit;
+  // Exploded View (uExplodeOffset > 0) tightens foreground layers to their razor-sharp original silhouette
+  // so zero blurry overhang fog floats in mid-air!
+  float explodeT = smoothstep(0.01, 0.12, uExplodeOffset);
+  if (uIsBackground < 0.5 && uIsBaseline < 0.5 && explodeT > 0.001) {
+    float sharpVis = smoothstep(0.18, 0.66, crispVis);
+    alpha = mix(alpha, sharpVis, explodeT);
+  }
 
   // Seamless zero-overlap midpoint clip across partitioned scroll zones:
   // Each zone was preprocessed with full overlap context (LaMa + Guided Filter),
@@ -122,7 +138,6 @@ void main() {
   if (alpha < 0.015) discard;
 
   vec3 col = baseSample.rgb;
-  float synth = texture2D(uSynthMaskTex, vUv).r;
 
   // ---- Dynamic Zoom Detail Enhancement (Streamed UHD + High-Freq Ink + Xuan Paper Grain) ----
   if (uEnableSrBoost > 0.5 && uUhdLoaded > 0.01 && uViewMode == 0) {
@@ -191,6 +206,12 @@ void main() {
     vec3 holeCol = vec3(0.08, 0.09, 0.10);
     float frontier = smoothstep(0.02, 0.22, grown) * (1.0 - smoothstep(0.55, 0.95, grown));
     col = mix(holeCol, col, grown) + vec3(0.86, 0.58, 0.28) * frontier * 0.72;
+  }
+
+  // Subtle museum glass-layer contour rim when layers are exploded apart
+  if (uIsBackground < 0.5 && uIsBaseline < 0.5 && explodeT > 0.05 && uViewMode == 0) {
+    vec3 rimCol = vec3(0.86, 0.76, 0.52);
+    col = mix(col, rimCol, silRim * explodeT * 0.26);
   }
 
   // ---- View Mode Overrides ----

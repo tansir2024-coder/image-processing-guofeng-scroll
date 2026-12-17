@@ -16,29 +16,35 @@ SCENES_DIR = ASSETS_DIR / "scenes"
 
 @dataclass
 class PipelineConfig:
-    """Configuration for the Guofeng Scroll 3D preprocessing pipeline."""
+    """Configuration for the Guofeng Scroll 3D v2.5 preprocessing pipeline."""
 
     # Input sizing
     max_size: int = 1280
 
-    # Depth estimation (Depth Anything V2 via HuggingFace transformers)
-    depth_model_id: str = "depth-anything/Depth-Anything-V2-Base-hf"
+    # Depth estimation (prefers local Depth-Anything-V2-Large -> Base -> HF Hub)
+    depth_model_id: str = "depth-anything/Depth-Anything-V2-Large-hf"
     depth_fallback_models: tuple[str, ...] = (
+        "depth-anything/Depth-Anything-V2-Base-hf",
         "depth-anything/Depth-Anything-V2-Small-hf",
-        "depth-anything/Depth-Anything-V2-Large-hf",
     )
 
-    # Guofeng depth post-processing
-    guided_radius: int = 16
-    guided_eps: float = 1e-3
-    blank_space_strength: float = 0.28
-    normal_strength: float = 4.2
+    # Dual-Scale PatchFusion fine-detail depth parameters
+    enable_patch_fusion: bool = True
+    fine_patch_size: int = 560
+    fine_detail_weight: float = 0.44
+    midfar_gamma: float = 0.78  # expands compressed mid/far mountain & village depth range
 
-    # Multi-layer continuous surface splitting
-    num_layers: int = 4
-    dilation_px: int = 64  # safety margin for large-angle parallax (+/- 22 deg)
+    # Guofeng depth post-processing
+    guided_radius: int = 6      # fine radius preserves distant houses, pavilions & twigs
+    guided_eps: float = 4e-4
+    blank_space_strength: float = 0.30
+    normal_strength: float = 4.6
+
+    # Multi-layer continuous surface splitting (5 layers for richer far/mid/near hierarchy)
+    num_layers: int = 5
+    dilation_px: int = 64
     feather_px: int = 3
-    min_component_ratio: float = 0.0008
+    min_component_ratio: float = 0.0005
 
     # Inpainting
     use_lama: bool = True
@@ -48,7 +54,7 @@ class PipelineConfig:
     use_superres: bool = True
     superres_scale: int = 2
     superres_tile_size: int = 512
-    ink_preserve_alpha: float = 0.22  # preserve authentic brush texture
+    ink_preserve_alpha: float = 0.22
 
     # Runtime
     device: str = field(

@@ -268,11 +268,11 @@ def run_pipeline(
     depth_est.release()
     timings["depth_estimation_s"] = round(time.perf_counter() - t0, 3)
 
-    # ---- Step 2: Global Guofeng Depth Optimization (Silk/Paper + 三远法 + Guided Filter) ----
-    notify("guofeng_opt", 0.25, "国画散点透视与古绢留白深度优化")
+    # ---- Step 2: Global Guofeng Depth Optimization (Silk/Paper + 三远法 + Fine Detail) ----
+    notify("guofeng_opt", 0.25, "国画散点透视、中远景细节拉伸与顶部古绢锁层优化")
     t0 = time.perf_counter()
-    depth_opt, blank_mask = optimize_guofeng_depth(work_rgb, raw_depth, cfg, layout=layout)
-    global_thresholds = compute_global_depth_thresholds(depth_opt, cfg.num_layers)
+    depth_opt, blank_mask, top_sky_global = optimize_guofeng_depth(work_rgb, raw_depth, cfg, layout=layout)
+    global_thresholds = compute_global_depth_thresholds(depth_opt, cfg.num_layers, top_sky_mask=top_sky_global)
     water_global = detect_water_mask(work_rgb, depth_opt)
 
     # Save global overview depth visualizations (for minimap & diagnostics)
@@ -312,6 +312,7 @@ def run_pipeline(
         wy1 = max(wy0 + 8, int(round(zdef["v1"] * work_h)))
         z_depth = cv2.resize(depth_opt[wy0:wy1, wx0:wx1], (bw, bh), interpolation=cv2.INTER_LINEAR)
         z_water = cv2.resize(water_global[wy0:wy1, wx0:wx1], (bw, bh), interpolation=cv2.INTER_LINEAR)
+        z_top_sky = cv2.resize(top_sky_global[wy0:wy1, wx0:wx1], (bw, bh), interpolation=cv2.INTER_NEAREST)
 
         # Auxiliary maps per zone
         z_normal = compute_normal_map(z_depth, strength=cfg.normal_strength)
@@ -325,9 +326,13 @@ def run_pipeline(
         _save_rgb(z_dir / "normal.png", z_normal)
         _save_gray(z_dir / "water_mask.png", z_water)
 
-        # Layer segmentation using GLOBAL thresholds + Guided Alpha Matting on this zone's RGB
+        # Layer segmentation using GLOBAL thresholds + Edge-Snapped Matting + Top-Sky Lock
         layers, _, _ = segment_depth_layers(
-            z_depth, cfg, rgb_guide=base_rgb, fixed_thresholds=global_thresholds
+            z_depth,
+            cfg,
+            rgb_guide=base_rgb,
+            fixed_thresholds=global_thresholds,
+            top_sky_mask=z_top_sky,
         )
 
         layer_entries = []
@@ -359,7 +364,17 @@ def run_pipeline(
             _save_rgba(z_dir / ours_file, ours_rgb, layer.render_alpha)
             _save_rgba(z_dir / trad_file, trad_rgb, layer.render_alpha)
             _save_gray(z_dir / depth_file, ours_depth)
-            _save_gray(z_dir / synth_file, layer.synthesized_mask)
+            # Pack 3 masks into RGB synth_mask (ZERO extra textures/requests!):
+            #   R = LaMa synthesized mask | G = crisp Exploded-View visible silhouette | B = contour rim
+            packed_mask = np.stack(
+                [
+                    np.clip(layer.synthesized_mask * 255.0, 0, 255),
+                    np.clip(layer.crisp_visible * 255.0, 0, 255),
+                    np.clip(layer.silhouette_rim * 255.0, 0, 255),
+                ],
+                axis=-1,
+            ).astype(np.uint8)
+            _save_rgb(z_dir / synth_file, packed_mask)
 
             combined_synth = np.maximum(combined_synth, layer.synthesized_mask)
             layer_entries.append(
@@ -508,6 +523,15 @@ def run_pipeline(
 
 
 def _layer_label(idx: int, total: int) -> str:
+    names_5 = [
+        "空绢远天（背景层）",
+        "远山烟波（远景层）",
+        "中远重峦村落（中远层）",
+        "中景主峰崖亭（中前层）",
+        "近景松石长桥（前景层）",
+    ]
+    if total == 5:
+        return names_5[idx]
     names_4 = ["远山云霭（背景层）", "中远重峦（中后层）", "中景峰亭（中前层）", "近景松石（前景层）"]
     if total == 4:
         return names_4[idx]

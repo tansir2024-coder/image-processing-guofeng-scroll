@@ -1080,8 +1080,9 @@ export class GuofengSceneEngine {
         this.renderer.render(this.mistScenes[i], this.camera);
       }
 
-      // Soaring valley birds placed between layer 1 and layer 2 -> genuinely occluded by foreground layers 2 & 3!
-      if (showAtmosphere && this.state.enableLife && i === 1) {
+      // Soaring valley birds placed in mid-far depth -> genuinely occluded by closer layers!
+      const birdLayerIdx = Math.max(1, Math.floor(this.layerScenes.length / 2) - 1);
+      if (showAtmosphere && this.state.enableLife && i === birdLayerIdx) {
         this.renderer.render(this.birdsScene, this.camera);
       }
     }

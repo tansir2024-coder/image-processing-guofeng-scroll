@@ -10,6 +10,21 @@ MODELS_DIR = ROOT / "models"
 
 DOWNLOADS = [
     (
+        MODELS_DIR / "depth-anything-v2-large" / "config.json",
+        "https://modelscope.cn/models/depth-anything/Depth-Anything-V2-Large-hf/resolve/master/config.json",
+        500,
+    ),
+    (
+        MODELS_DIR / "depth-anything-v2-large" / "preprocessor_config.json",
+        "https://modelscope.cn/models/depth-anything/Depth-Anything-V2-Large-hf/resolve/master/preprocessor_config.json",
+        300,
+    ),
+    (
+        MODELS_DIR / "depth-anything-v2-large" / "model.safetensors",
+        "https://modelscope.cn/models/depth-anything/Depth-Anything-V2-Large-hf/resolve/master/model.safetensors",
+        1_200_000_000,
+    ),
+    (
         MODELS_DIR / "depth-anything-v2-base" / "config.json",
         "https://modelscope.cn/models/depth-anything/Depth-Anything-V2-Base-hf/resolve/master/config.json",
         500,

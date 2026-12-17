@@ -19,8 +19,12 @@ def main() -> None:
     samples = ensure_sample_paintings()
     cfg = PipelineConfig(
         max_size=1280,
-        num_layers=4,
+        num_layers=5,
         dilation_px=64,
+        enable_patch_fusion=True,
+        fine_patch_size=560,
+        fine_detail_weight=0.44,
+        midfar_gamma=0.78,
         use_lama=True,
         use_superres=True,
     )
