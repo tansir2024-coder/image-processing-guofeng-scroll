@@ -9,11 +9,26 @@ const splitOverlay = $("split-overlay");
 const splitLine = $("split-line");
 const splitLabelLeft = $("split-label-left");
 const splitLabelRight = $("split-label-right");
+const minimapDock = $("minimap-dock");
+const minimapTrack = $("minimap-track");
+const minimapImg = $("minimap-img");
+const minimapZones = $("minimap-zones");
+const minimapViewport = $("minimap-viewport");
+const zonePills = $("zone-pills");
 
 let scenesList = [];
 let currentManifest = null;
 let loupeNorm = { x: 0.5, y: 0.5 };
 let loupeVisibleState = false;
+let lastZoneSig = "";
+
+const ZONE_STATUS_CN = {
+  unloaded: "休眠",
+  "loading-base": "载入中",
+  base: "3D基础",
+  "loading-uhd": "升超清",
+  uhd: "超清流式",
+};
 
 const engine = new GuofengSceneEngine(canvas, (info) => {
   $("t-fps").textContent = info.fps;
@@ -22,7 +37,7 @@ const engine = new GuofengSceneEngine(canvas, (info) => {
   $("val-lod").textContent = `${info.zoomBoostPct}%`;
   $("lod-bar").style.width = `${info.zoomBoostPct}%`;
 
-  // Sync split-screen line during automated cinematics
+  // Split-screen overlay sync
   if (info.splitEnabled) {
     splitOverlay.classList.remove("hidden");
     splitLine.style.left = `${info.splitX * 100}%`;
@@ -31,7 +46,25 @@ const engine = new GuofengSceneEngine(canvas, (info) => {
     splitOverlay.classList.add("hidden");
   }
 
-  // Sync circular loupe visibility & drawing
+  // Minimap viewport rectangle sync
+  if (info.viewportRect && currentManifest) {
+    const r = info.viewportRect;
+    minimapViewport.style.left = `${r.u0 * 100}%`;
+    minimapViewport.style.width = `${Math.max(4, (r.u1 - r.u0) * 100)}%`;
+    minimapViewport.style.top = `${r.v0 * 100}%`;
+    minimapViewport.style.height = `${Math.max(6, (r.v1 - r.v0) * 100)}%`;
+  }
+
+  // Partitioned Zone Streaming status pills sync (only update DOM when status changes)
+  if (info.zones && info.zones.length) {
+    const sig = info.zones.map((z) => z.status).join("|");
+    if (sig !== lastZoneSig) {
+      lastZoneSig = sig;
+      renderZoneHud(info.zones);
+    }
+  }
+
+  // Circular loupe sync
   if (info.loupeVisible) {
     loupeCanvas.classList.remove("hidden");
     if (info.activeCinematic) {
@@ -46,10 +79,61 @@ const engine = new GuofengSceneEngine(canvas, (info) => {
   }
 });
 
+function renderZoneHud(zones) {
+  zonePills.innerHTML = "";
+  minimapZones.innerHTML = "";
+  zones.forEach((z) => {
+    const pill = document.createElement("span");
+    const cls = z.status === "uhd" ? "uhd" : z.status === "base" ? "base" : z.status.startsWith("loading") ? "loading" : "";
+    pill.className = `zone-pill ${cls}`;
+    pill.textContent = `Z${z.index + 1}:${ZONE_STATUS_CN[z.status] || z.status}`;
+    zonePills.appendChild(pill);
+
+    const box = document.createElement("div");
+    box.className = `minimap-zone-box ${cls}`;
+    box.style.left = `${z.u0 * 100}%`;
+    box.style.width = `${(z.u1 - z.u0) * 100}%`;
+    box.style.top = `${z.v0 * 100}%`;
+    box.style.height = `${(z.v1 - z.v0) * 100}%`;
+    minimapZones.appendChild(box);
+  });
+}
+
+// ---- Interaction Mode Toggle (Pan vs Orbit) ----
+function setModeUI(mode) {
+  engine.setInteractionMode(mode);
+  $("btn-mode-pan").classList.toggle("active", mode === "pan");
+  $("btn-mode-orbit").classList.toggle("active", mode === "orbit");
+  $("t-hint").textContent =
+    mode === "pan"
+      ? "左键平移漫游 · 右键旋转视角 · WASD平移 · 滚轮缩放 · 双击复位"
+      : "左键旋转视角 · 右键平移漫游 · WASD平移 · 滚轮缩放 · 双击复位";
+}
+$("btn-mode-pan").addEventListener("click", () => setModeUI("pan"));
+$("btn-mode-orbit").addEventListener("click", () => setModeUI("orbit"));
+
+// ---- Interactive Minimap Click / Drag Scrubbing ----
+let scrubbingMap = false;
+function scrubFromEvent(e) {
+  const rect = minimapTrack.getBoundingClientRect();
+  const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+  const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+  engine.panToNormalized(nx, ny);
+}
+minimapTrack.addEventListener("pointerdown", (e) => {
+  scrubbingMap = true;
+  minimapTrack.setPointerCapture(e.pointerId);
+  scrubFromEvent(e);
+});
+minimapTrack.addEventListener("pointermove", (e) => {
+  if (scrubbingMap) scrubFromEvent(e);
+});
+minimapTrack.addEventListener("pointerup", () => (scrubbingMap = false));
+
 // ---- Helper Labels ----
 const MODE_NAMES = ["3D 立体", "原画平面", "水墨深度图", "伪彩深度图", "补全高亮"];
 const GROUP_NAMES = {
-  ours: "完整方案 (LaMa+超分)",
+  ours: "完整方案 (LaMa+分区超清)",
   traditional: "对照B · 传统修补",
   baseline: "对照A · 单层无补全",
 };
@@ -71,10 +155,10 @@ function playScrollCurtain(titleText) {
     setTimeout(() => {
       curtain.classList.add("open");
       engine.state.targetRelief = 1.0;
-    }, 320);
+    }, 280);
     setTimeout(() => {
       curtain.classList.add("hidden");
-    }, 1850);
+    }, 1750);
   });
 }
 
@@ -99,6 +183,12 @@ async function loadScenesList(selectId = null) {
   const res = await fetch("/api/scenes");
   const data = await res.json();
   scenesList = data.scenes || [];
+  // Prefer 千里江山图 first if present
+  scenesList.sort((a, b) => {
+    const rank = (id) => (id.includes("qianli") ? 0 : id.includes("xishan") ? 1 : id.includes("zaochun") ? 2 : 3);
+    return rank(a.id) - rank(b.id);
+  });
+
   const sel = $("scene-select");
   sel.innerHTML = "";
   scenesList.forEach((sc) => {
@@ -118,18 +208,36 @@ async function loadScenesList(selectId = null) {
 
 async function activateScene(manifest, withCurtain = false) {
   $("loading-mask").classList.remove("hidden");
-  $("loading-text").textContent = `正在载入「${manifest.title}」多层立体曲面...`;
+  $("loading-text").textContent = `正在流式载入「${manifest.title}」(${manifest.width}×${manifest.height} · ${manifest.zones.length} 分区)...`;
   currentManifest = manifest;
+  lastZoneSig = "";
 
   try {
     await engine.loadScene(manifest);
     $("scene-title").textContent = manifest.title;
     $("scene-subtitle").textContent = manifest.subtitle;
+
+    // Configure minimap aspect ratio accurately for wide, tall, and portrait paintings
+    const base = manifest.baseUrl || `/assets/scenes/${manifest.id}`;
+    minimapImg.src = `${base}/${manifest.overview.image}`;
+    minimapDock.classList.remove("hidden");
+    if (manifest.aspect < 0.92) {
+      minimapTrack.classList.add("tall");
+      const h = 152;
+      minimapTrack.style.height = `${h}px`;
+      minimapTrack.style.width = `${Math.max(72, Math.round(h * manifest.aspect))}px`;
+    } else {
+      minimapTrack.classList.remove("tall");
+      const h = manifest.layout === "wide-scroll" ? 68 : 88;
+      minimapTrack.style.height = `${h}px`;
+      minimapTrack.style.width = `${Math.min(480, Math.max(120, Math.round(h * manifest.aspect)))}px`;
+    }
+
     const m = manifest.metrics || {};
     const t = m.timings || {};
     const mods = manifest.models || {};
     $("t-metrics").textContent =
-      `深度: ${(mods.depth || "").split("/").pop()} | 补全: ${mods.inpaint || "-"} | 超分: ${mods.superres || "-"} | 预处理: ${t.total_s ?? "-"}s | 峰值显存: ${m.peakVramMB ?? "-"}MB`;
+      `原图: ${manifest.width}×${manifest.height} | 分区: ${m.zoneCount || 1} | 深度: ${mods.depth || "-"} | 补全: ${mods.inpaint || "-"} | 峰值显存: ${m.peakVramMB ?? "-"}MB`;
     $("loading-mask").classList.add("hidden");
     if (withCurtain) playScrollCurtain(manifest.title.split("·")[0].trim());
   } catch (err) {
@@ -149,14 +257,12 @@ $("btn-scroll-intro").addEventListener("click", () => {
   engine.playCinematic("scroll_intro");
 });
 
-// Panel collapse
 $("btn-toggle-panel").addEventListener("click", () => {
   const panel = $("control-panel");
   panel.classList.toggle("collapsed");
   $("btn-toggle-panel").textContent = panel.classList.contains("collapsed") ? "◂" : "▸";
 });
 
-// View Mode buttons
 $("view-mode-btns").addEventListener("click", (e) => {
   const btn = e.target.closest("button[data-view]");
   if (!btn) return;
@@ -170,7 +276,6 @@ $("btn-reset-cam").addEventListener("click", () => {
   engine.resetCamera();
 });
 
-// Control Group buttons
 $("group-btns").addEventListener("click", (e) => {
   const btn = e.target.closest("button[data-group]");
   if (!btn) return;
@@ -179,7 +284,6 @@ $("group-btns").addEventListener("click", (e) => {
   engine.setControlGroup(btn.dataset.group);
 });
 
-// Split-Screen comparison
 function parsePresetVal(val) {
   const [group, viewStr] = val.split(":");
   return { group, viewMode: parseInt(viewStr, 10) };
@@ -204,7 +308,6 @@ $("sel-right").addEventListener("change", (e) => {
   updateSplitLabels();
 });
 
-// Drag split-screen handle
 let draggingSplit = false;
 splitLine.addEventListener("pointerdown", (e) => {
   e.stopPropagation();
@@ -213,13 +316,11 @@ splitLine.addEventListener("pointerdown", (e) => {
 });
 splitLine.addEventListener("pointermove", (e) => {
   if (!draggingSplit) return;
-  const ratio = e.clientX / window.innerWidth;
-  engine.setSplitX(ratio);
+  engine.setSplitX(e.clientX / window.innerWidth);
   splitLine.style.left = `${engine.state.splitX * 100}%`;
 });
 splitLine.addEventListener("pointerup", () => (draggingSplit = false));
 
-// Depth / Explode / Inpaint Growth sliders
 $("rng-depth").addEventListener("input", (e) => {
   const v = parseFloat(e.target.value);
   $("val-depth").textContent = v.toFixed(2);
@@ -238,11 +339,7 @@ $("rng-reveal").addEventListener("input", (e) => {
   engine.setInpaintReveal(v);
 });
 
-$("btn-demo-growth").addEventListener("click", () => {
-  engine.playCinematic("explode_growth");
-});
-
-// Zoom Dynamic Detail Enhancement & Loupe
+$("btn-demo-growth").addEventListener("click", () => engine.playCinematic("explode_growth"));
 $("chk-sr").addEventListener("change", (e) => engine.setEnableSrBoost(e.target.checked));
 
 $("chk-loupe").addEventListener("change", (e) => {
@@ -389,7 +486,7 @@ $("upload-form").addEventListener("submit", async (e) => {
 
   const fd = new FormData();
   fd.append("file", file);
-  fd.append("title", $("inp-title").value || "自定义山水局部");
+  fd.append("title", $("inp-title").value || "自定义山水长卷");
   fd.append("style", $("inp-style").value);
   fd.append("num_layers", $("inp-layers").value);
   fd.append("dilation_px", $("inp-dilation").value);
@@ -421,6 +518,9 @@ $("upload-form").addEventListener("submit", async (e) => {
     progMsg.textContent = `上传失败: ${err.message}`;
   }
 });
+
+// Expose engine cleanly for automated visual inspection & debugging
+window.__guofengEngine = engine;
 
 // ---- Bootstrap ----
 fetchHealth();

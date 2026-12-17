@@ -1,4 +1,4 @@
-"""Prepare and preprocess the default Guofeng landscape sample scenes on GPU."""
+"""Preprocess all 3 authentic ultra-HD Chinese landscape masterpieces with partitioned tiling."""
 from __future__ import annotations
 
 import logging
@@ -16,7 +16,7 @@ from pipeline.sample_paintings import ensure_sample_paintings
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    samples = ensure_sample_paintings(prefer_download=True)
+    samples = ensure_sample_paintings()
     cfg = PipelineConfig(
         max_size=1280,
         num_layers=4,
@@ -35,8 +35,9 @@ def main() -> None:
             config=cfg,
         )
         print(
-            f"Done: {manifest['id']} | Models={manifest['models']} | "
-            f"Timings={manifest['metrics']['timings']} | PeakVRAM={manifest['metrics']['peakVramMB']}MB"
+            f"Done: {manifest['id']} | Layout={manifest['layout']} | Zones={manifest['metrics']['zoneCount']} | "
+            f"Models={manifest['models']} | Timings={manifest['metrics']['timings']} | "
+            f"PeakVRAM={manifest['metrics']['peakVramMB']}MB"
         )
 
 

@@ -4,6 +4,11 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>古画立体浏览 · Guofeng Scroll 3D</title>
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='5' fill='%23b83b32'/%3E%3Crect x='3' y='3' width='26' height='26' rx='3' fill='none' stroke='%23f6efe2' stroke-opacity='0.65' stroke-width='1.5'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-size='16' fill='%23f6efe2' font-family='serif'%3E绘%3C/text%3E%3C/svg%3E"
+    />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
@@ -19,16 +24,20 @@
           <span class="seal-stamp">绘境</span>
           <div class="brand-text">
             <h1 id="scene-title">古画立体浏览</h1>
-            <p id="scene-subtitle">正在载入山水画卷资产...</p>
+            <p id="scene-subtitle">正在载入极高清山水画卷...</p>
           </div>
         </div>
 
         <div class="top-actions">
-          <select id="scene-select" class="gf-select" title="切换古画场景"></select>
-          <button id="btn-scroll-intro" class="gf-btn" title="播放长卷展开入画开场">长卷入画</button>
+          <div class="mode-switch" title="切换左键拖拽行为（支持 WASD / 方向键随时平移）">
+            <button id="btn-mode-pan" class="mode-btn active">✋ 平移漫游</button>
+            <button id="btn-mode-orbit" class="mode-btn">⟳ 旋转视角</button>
+          </div>
+          <select id="scene-select" class="gf-select" title="切换名画场景"></select>
+          <button id="btn-scroll-intro" class="gf-btn" title="播放长卷漫游入画">长卷入画</button>
           <button id="btn-upload" class="gf-btn accent">上传古画</button>
           <button id="btn-record" class="gf-btn record-btn">● 录制 60FPS</button>
-          <button id="btn-cinema" class="gf-btn" title="快捷键 H 切换纯净展示模式">纯净模式 (H)</button>
+          <button id="btn-cinema" class="gf-btn" title="快捷键 H 切换纯净模式">纯净 (H)</button>
           <span id="gpu-badge" class="gpu-badge">检测 GPU...</span>
         </div>
       </header>
@@ -59,6 +68,19 @@
         <!-- Guofeng Circular Magnifier Loupe -->
         <canvas id="loupe-canvas" class="loupe-canvas hidden" width="240" height="240"></canvas>
 
+        <!-- Interactive Scroll Minimap + Partitioned Zone Streaming HUD -->
+        <div id="minimap-dock" class="minimap-dock ui-chrome hidden">
+          <div class="minimap-header">
+            <span class="minimap-title">长卷全景导航（拖动/点击平移）</span>
+            <div id="zone-pills" class="zone-pills"></div>
+          </div>
+          <div id="minimap-track" class="minimap-track">
+            <img id="minimap-img" alt="长卷缩略图" draggable="false" />
+            <div id="minimap-zones" class="minimap-zones"></div>
+            <div id="minimap-viewport" class="minimap-viewport"></div>
+          </div>
+        </div>
+
         <!-- Pure Cinema Exit Hint -->
         <div id="cinema-hint" class="cinema-hint hidden">按 H 键退出纯净模式</div>
 
@@ -66,7 +88,7 @@
         <div id="loading-mask" class="loading-mask">
           <div class="loading-box">
             <div class="seal-stamp lg">墨</div>
-            <div id="loading-text">正在加载多层立体山水资产...</div>
+            <div id="loading-text">正在流式加载极高清分区立体资产...</div>
           </div>
         </div>
       </main>
@@ -118,7 +140,7 @@
               <div class="sel-pair">
                 <span>右侧</span>
                 <select id="sel-right" class="gf-select sm">
-                  <option value="ours:0" selected>完整方案 (LaMa+超分)</option>
+                  <option value="ours:0" selected>完整方案 (LaMa+分区超清)</option>
                   <option value="traditional:0">对照B · 传统修补</option>
                   <option value="ours:2">水墨深度图</option>
                   <option value="ours:3">伪彩深度图</option>
@@ -132,8 +154,8 @@
             <h3>立体分层与补全生长</h3>
             <div class="slider-row">
               <span>立体深度</span>
-              <input type="range" id="rng-depth" min="0.15" max="0.90" step="0.01" value="0.52" />
-              <em id="val-depth">0.52</em>
+              <input type="range" id="rng-depth" min="0.15" max="0.90" step="0.01" value="0.46" />
+              <em id="val-depth">0.46</em>
             </div>
             <div class="slider-row">
               <span>爆炸分层</span>
@@ -153,17 +175,17 @@
             <h3>缩放动态画质补强</h3>
             <div class="lod-meter">
               <div class="lod-head">
-                <span>当前倍率 <strong id="val-zoom">1.05×</strong></span>
+                <span>当前倍率 <strong id="val-zoom">1.08×</strong></span>
                 <span>细节补强 <strong id="val-lod">0%</strong></span>
               </div>
               <div class="lod-track"><div id="lod-bar" class="lod-fill"></div></div>
             </div>
             <label class="toggle-row">
-              <span>视距自适应超分细节 (GLSL LOD)</span>
+              <span>视距自适应分区超清 (LOD Streaming)</span>
               <input type="checkbox" id="chk-sr" checked />
             </label>
             <label class="toggle-row">
-              <span>国风圆形放大镜对照（低清 vs 超分）</span>
+              <span>国风圆形放大镜对照（基础 vs 超清）</span>
               <input type="checkbox" id="chk-loupe" />
             </label>
             <button id="btn-roi-boost" class="gf-btn accent full">⚡ 4060 局部 ROI 实时精修超分</button>
@@ -204,7 +226,7 @@
               <button id="btn-stop-cine" class="mini-link">停止</button>
             </div>
             <div class="btn-grid cols-2" id="cine-btns">
-              <button class="chip" data-cine="scroll_intro">长卷入画总览</button>
+              <button class="chip" data-cine="scroll_intro">长卷漫游入画</button>
               <button class="chip" data-cine="wide_parallax">大角度视差漫游</button>
               <button class="chip" data-cine="explode_growth">爆炸与补全生长</button>
               <button class="chip" data-cine="zoom_detail_boost">缩放画质补强</button>
@@ -219,7 +241,7 @@
         <div class="tele-group">
           <span>FPS <strong id="t-fps">60</strong></span>
           <span>视角 <strong id="t-angle">0.0° / 0.0°</strong></span>
-          <span>左键旋转 · 右键/Shift平移 · 滚轮缩放 · 双击复位</span>
+          <span id="t-hint">左键平移漫游 · 右键旋转视角 · WASD平移 · 滚轮缩放 · 双击复位</span>
         </div>
         <div class="tele-group" id="t-metrics">算法指标加载中...</div>
       </footer>
@@ -228,18 +250,18 @@
       <div id="upload-modal" class="modal hidden">
         <div class="modal-card">
           <div class="modal-head">
-            <h2>上传古画局部实时预处理</h2>
+            <h2>上传古画实时预处理（自动分区流式切片）</h2>
             <button id="btn-close-upload" class="close-btn">✕</button>
           </div>
           <form id="upload-form" class="upload-form">
             <label class="field">
-              <span>选择山水画图片 (JPG / PNG / WebP)</span>
+              <span>选择山水画图片 (JPG / PNG / WebP，支持极高清长卷)</span>
               <input type="file" id="inp-file" accept="image/*" required />
             </label>
             <div class="field-row">
               <label class="field">
                 <span>画作标题</span>
-                <input type="text" id="inp-title" value="自定义山水局部" />
+                <input type="text" id="inp-title" value="自定义山水长卷" />
               </label>
               <label class="field">
                 <span>画风先验</span>
@@ -264,7 +286,7 @@
               <p id="upload-progress-msg">等待中...</p>
             </div>
             <button type="submit" id="btn-submit-upload" class="gf-btn accent full">
-              开始 4060 GPU 预处理并生成立体场景
+              开始 4060 GPU 分区预处理并生成立体场景
             </button>
           </form>
         </div>

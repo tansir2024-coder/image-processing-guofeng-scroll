@@ -9,6 +9,14 @@ import {
 } from "./shaders.js";
 import { CINEMATIC_PRESETS } from "./cinematics.js";
 
+/**
+ * Partitioned Ultra-HD Scroll 3D Engine (v2):
+ *  - Viewport-driven Zone Streaming (loads only visible zones + prefetches 1 neighbor,
+ *    dynamically streams Ultra-HD detail textures on focus/zoom, evicts far off-screen zones)
+ *  - Artifact-free layer-by-layer depth-cleared rendering (zero Z-fighting, zero dark fringe halos)
+ *  - First-class smooth long-scroll panning (Left-drag Pan mode + WASD/Arrows + Minimap scrub)
+ *    plus large-angle orbit rotation (+/- 24 deg)
+ */
 export class GuofengSceneEngine {
   constructor(canvas, onStateChange = null) {
     this.canvas = canvas;
@@ -18,7 +26,7 @@ export class GuofengSceneEngine {
       canvas,
       antialias: true,
       alpha: false,
-      preserveDrawingBuffer: true, // Needed for ROI capture & clean screenshots
+      preserveDrawingBuffer: true,
       powerPreference: "high-performance",
     });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
@@ -26,11 +34,10 @@ export class GuofengSceneEngine {
     this.renderer.autoClear = false;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
 
-    this.scene = new THREE.Scene();
-    this.camera = new THREE.PerspectiveCamera(40, 16 / 9, 0.1, 30);
+    this.camera = new THREE.PerspectiveCamera(40, 16 / 9, 0.1, 35);
     this.camera.position.set(0, 0, 3.0);
 
-    // Offscreen render target + DepthTexture for Cinematic Bokeh DOF
+    // Offscreen render target + DepthTexture for optional Bokeh DOF
     this.rt = null;
     this.dofScene = new THREE.Scene();
     this.dofCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
@@ -44,39 +51,39 @@ export class GuofengSceneEngine {
         uFocusDepth: { value: 0.45 },
         uAperture: { value: 0.0 },
         uCameraNear: { value: 0.1 },
-        uCameraFar: { value: 30.0 },
+        uCameraFar: { value: 35.0 },
       },
       depthTest: false,
       depthWrite: false,
     });
-    const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), this.dofMat);
-    this.dofScene.add(quad);
+    this.dofScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), this.dofMat));
 
-    // Scene groups
-    this.rootGroup = new THREE.Group();
-    this.scene.add(this.rootGroup);
-    this.layeredGroup = new THREE.Group();
-    this.baselineGroup = new THREE.Group();
-    this.mistGroup = new THREE.Group();
-    this.lifeGroup = new THREE.Group();
-    this.rootGroup.add(this.layeredGroup);
-    this.rootGroup.add(this.baselineGroup);
-    this.rootGroup.add(this.mistGroup);
-    this.rootGroup.add(this.lifeGroup);
+    // Separate render buckets for strictly ordered, artifact-free layer-by-layer rendering
+    this.overviewScene = new THREE.Scene();
+    this.baselineScene = new THREE.Scene();
+    this.layerScenes = []; // array of THREE.Scene, one per depth layer 0..N-1
+    this.mistScenes = [];  // inter-layer mist scenes
+    this.birdsScene = new THREE.Scene();
+    this.petalsScene = new THREE.Scene();
 
-    // Assets & meshes
     this.manifest = null;
-    this.textures = [];
-    this.layerMeshes = [];
-    this.baselineMesh = null;
-    this.mistMeshes = [];
+    this.baseUrl = "";
+    this.paperGrainTex = null;
+    this.overviewMesh = null;
+    this.overviewImgEl = null;
+
+    // Partitioned zone records: { def, state, uhdLoaded, uhdBlend, meshes, baselineMesh, textures, uhdImgEl, ... }
+    this.zones = [];
+    this.planeW = 3.2;
+    this.planeH = 2.0;
+    this.numLayers = 4;
+
     this.birds = [];
     this.petals = null;
-    this.origImageEl = null;
-    this.srImageEl = null;
 
     // Interactive state
     this.state = {
+      interactionMode: "pan", // "pan" (left-drag pan, right-drag rotate) | "orbit" (left-drag rotate, right-drag pan)
       viewMode: 0, // 0=3D, 1=Original, 2=InkDepth, 3=ColorDepth, 4=SynthHighlight
       controlGroup: "ours", // "ours" | "traditional" | "baseline"
       splitEnabled: false,
@@ -84,7 +91,7 @@ export class GuofengSceneEngine {
       leftConfig: { group: "baseline", viewMode: 0 },
       rightConfig: { group: "ours", viewMode: 0 },
 
-      depthScale: 0.52,
+      depthScale: 0.46,
       reliefProgress: 1.0,
       targetRelief: 1.0,
       explode: 0.0,
@@ -98,8 +105,8 @@ export class GuofengSceneEngine {
       enableAerial: true,
       enableDof: false,
       focusDepth: 0.48,
-      dofAperture: 0.52,
-      lightingMode: 0, // 0=Natural, 1=Dawn, 2=Sunlit, 3=Dusk
+      dofAperture: 0.50,
+      lightingMode: 0,
       hoverParallax: true,
 
       contourPulse: -0.3,
@@ -108,12 +115,14 @@ export class GuofengSceneEngine {
       loupeVisible: false,
     };
 
-    // Camera spring target & current state
-    this.camTarget = { yaw: 0, pitch: 0, zoom: 1.05, panX: 0, panY: 0 };
-    this.camCurrent = { yaw: 0, pitch: 0, zoom: 1.05, panX: 0, panY: 0 };
+    // Camera state
+    this.camHome = { yaw: 0, pitch: 0, zoom: 1.08, panX: 0, panY: 0 };
+    this.camTarget = { ...this.camHome };
+    this.camCurrent = { ...this.camHome };
     this.pointerNorm = { x: 0, y: 0 };
+    this.keysDown = new Set();
 
-    // Active cinematic playback
+    // Active cinematic
     this.activeCinematic = null;
     this.cinematicTime = 0;
 
@@ -122,12 +131,13 @@ export class GuofengSceneEngine {
     this.recordedChunks = [];
     this.isRecording = false;
 
-    // Timing & FPS
+    // Timing & telemetry
     this.clock = new THREE.Clock();
     this.elapsed = 0;
     this.fps = 60;
     this._frameCount = 0;
     this._fpsTimer = 0;
+    this._streamTimer = 0;
 
     this._initInputListeners();
     this._handleResize();
@@ -137,7 +147,7 @@ export class GuofengSceneEngine {
 
   _initInputListeners() {
     let dragging = false;
-    let dragMode = "orbit";
+    let dragAction = "pan";
     let lastX = 0;
     let lastY = 0;
 
@@ -146,7 +156,12 @@ export class GuofengSceneEngine {
     this.canvas.addEventListener("pointerdown", (e) => {
       if (this.activeCinematic) this.stopCinematic();
       dragging = true;
-      dragMode = e.button === 2 || e.shiftKey ? "pan" : "orbit";
+      const isSecondary = e.button === 2 || e.shiftKey || e.altKey;
+      if (this.state.interactionMode === "pan") {
+        dragAction = isSecondary ? "orbit" : "pan";
+      } else {
+        dragAction = isSecondary ? "pan" : "orbit";
+      }
       lastX = e.clientX;
       lastY = e.clientY;
       this.canvas.setPointerCapture(e.pointerId);
@@ -163,22 +178,17 @@ export class GuofengSceneEngine {
       lastX = e.clientX;
       lastY = e.clientY;
 
-      if (dragMode === "orbit") {
-        // Large-angle safe orbit (+/- 24 deg yaw, +/- 15 deg pitch)
+      if (dragAction === "orbit") {
         this.camTarget.yaw = THREE.MathUtils.clamp(this.camTarget.yaw - dx * 1.45, -0.44, 0.44);
         this.camTarget.pitch = THREE.MathUtils.clamp(this.camTarget.pitch + dy * 0.95, -0.28, 0.28);
       } else {
-        const panLimit = 0.45 * this.camTarget.zoom;
-        this.camTarget.panX = THREE.MathUtils.clamp(
-          this.camTarget.panX - dx * (1.8 / this.camTarget.zoom),
-          -panLimit,
-          panLimit
-        );
-        this.camTarget.panY = THREE.MathUtils.clamp(
-          this.camTarget.panY + dy * (1.4 / this.camTarget.zoom),
-          -panLimit * 0.75,
-          panLimit * 0.75
-        );
+        // World-accurate drag panning scaled to current frustum height & width
+        const dist = 3.05 / this.camTarget.zoom;
+        const visH = 2 * dist * Math.tan(THREE.MathUtils.degToRad(this.camera.fov * 0.5));
+        const visW = visH * this.camera.aspect;
+        this.camTarget.panX -= dx * visW;
+        this.camTarget.panY += dy * visH;
+        this._clampPan();
       }
     });
 
@@ -197,12 +207,44 @@ export class GuofengSceneEngine {
         e.preventDefault();
         if (this.activeCinematic) this.stopCinematic();
         const factor = Math.exp(-e.deltaY * 0.0012);
-        this.camTarget.zoom = THREE.MathUtils.clamp(this.camTarget.zoom * factor, 0.72, 3.8);
+        this.camTarget.zoom = THREE.MathUtils.clamp(this.camTarget.zoom * factor, 0.65, 4.2);
+        this._clampPan();
       },
       { passive: false }
     );
 
     this.canvas.addEventListener("dblclick", () => this.resetCamera());
+
+    window.addEventListener("keydown", (e) => {
+      if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
+      this.keysDown.add(e.key.toLowerCase());
+    });
+    window.addEventListener("keyup", (e) => {
+      this.keysDown.delete(e.key.toLowerCase());
+    });
+  }
+
+  getPanBounds(zoomVal = this.camTarget.zoom) {
+    const dist = 3.05 / Math.max(0.5, zoomVal);
+    const visH = 2 * dist * Math.tan(THREE.MathUtils.degToRad(this.camera.fov * 0.5));
+    const visW = visH * this.camera.aspect;
+    const maxX = Math.max(0.05, (this.planeW - visW * 0.68) * 0.5);
+    const maxY = Math.max(0.05, (this.planeH - visH * 0.68) * 0.5);
+    return { maxX, maxY, visW, visH };
+  }
+
+  _clampPan() {
+    const { maxX, maxY } = this.getPanBounds(this.camTarget.zoom);
+    this.camTarget.panX = THREE.MathUtils.clamp(this.camTarget.panX, -maxX, maxX);
+    this.camTarget.panY = THREE.MathUtils.clamp(this.camTarget.panY, -maxY, maxY);
+  }
+
+  /** Jump/scrub smoothly to normalized scroll coordinates (nx: 0..1 left->right, ny: 0..1 top->bottom). */
+  panToNormalized(nx, ny) {
+    if (this.activeCinematic) this.stopCinematic();
+    this.camTarget.panX = (nx - 0.5) * this.planeW;
+    this.camTarget.panY = (0.5 - ny) * this.planeH;
+    this._clampPan();
   }
 
   _handleResize() {
@@ -228,22 +270,34 @@ export class GuofengSceneEngine {
     this.dofMat.uniforms.uTexelSize.value.set(1 / rtw, 1 / rth);
   }
 
-  _disposeCurrentScene() {
-    for (const grp of [this.layeredGroup, this.baselineGroup, this.mistGroup, this.lifeGroup]) {
-      while (grp.children.length > 0) {
-        const obj = grp.children.pop();
-        if (obj.geometry) obj.geometry.dispose();
-        if (obj.material) {
-          if (Array.isArray(obj.material)) obj.material.forEach((m) => m.dispose());
-          else obj.material.dispose();
-        }
+  _clearSceneBucket(sc) {
+    while (sc.children.length > 0) {
+      const obj = sc.children.pop();
+      if (obj.geometry) obj.geometry.dispose();
+      if (obj.material) {
+        if (Array.isArray(obj.material)) obj.material.forEach((m) => m.dispose());
+        else obj.material.dispose();
       }
     }
-    this.textures.forEach((t) => t.dispose());
-    this.textures = [];
-    this.layerMeshes = [];
-    this.baselineMesh = null;
-    this.mistMeshes = [];
+  }
+
+  _disposeCurrentScene() {
+    this.zones.forEach((z) => this._evictZoneBase(z));
+    this.zones = [];
+    this._clearSceneBucket(this.overviewScene);
+    this._clearSceneBucket(this.baselineScene);
+    this.layerScenes.forEach((sc) => this._clearSceneBucket(sc));
+    this.mistScenes.forEach((sc) => this._clearSceneBucket(sc));
+    this._clearSceneBucket(this.birdsScene);
+    this._clearSceneBucket(this.petalsScene);
+    this.layerScenes = [];
+    this.mistScenes = [];
+    if (this.paperGrainTex) {
+      this.paperGrainTex.dispose();
+      this.paperGrainTex = null;
+    }
+    this.overviewMesh = null;
+    this.overviewImgEl = null;
     this.birds = [];
     this.petals = null;
   }
@@ -259,7 +313,6 @@ export class GuofengSceneEngine {
           tex.magFilter = THREE.LinearFilter;
           tex.anisotropy = Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
           tex.colorSpace = isColor ? THREE.SRGBColorSpace : THREE.NoColorSpace;
-          this.textures.push(tex);
           resolve(tex);
         },
         undefined,
@@ -281,215 +334,417 @@ export class GuofengSceneEngine {
   async loadScene(manifest) {
     this._disposeCurrentScene();
     this.manifest = manifest;
-    const base = manifest.baseUrl || `/assets/scenes/${manifest.id}`;
-    const cacheBust = `?v=${Date.now()}`;
-    const u = (f) => `${base}/${f}${cacheBust}`;
+    this.baseUrl = manifest.baseUrl || `/assets/scenes/${manifest.id}`;
+    this._cacheBust = `?v=${Date.now()}`;
+    const ovUrl = (f) => `${this.baseUrl}/${f}${this._cacheBust}`;
 
-    // Load shared maps in parallel
-    const [
-      origTex,
-      srTex,
-      detailHfTex,
-      paperGrainTex,
-      depthTex,
-      depthInkTex,
-      depthColorTex,
-      normalTex,
-      waterMaskTex,
-      inpaintAllTex,
-      origImg,
-      srImg,
-    ] = await Promise.all([
-      this._loadTexture(u(manifest.assets.original), true),
-      this._loadTexture(u(manifest.assets.originalSr), true),
-      this._loadTexture(u(manifest.assets.detailHf), false),
-      this._loadTexture(u(manifest.assets.paperGrain), false),
-      this._loadTexture(u(manifest.assets.depth), false),
-      this._loadTexture(u(manifest.assets.depthInk), true),
-      this._loadTexture(u(manifest.assets.depthColor), true),
-      this._loadTexture(u(manifest.assets.normal), false),
-      this._loadTexture(u(manifest.assets.waterMask), false),
-      this._loadTexture(u(manifest.assets.inpaintMaskAll), false),
-      this._loadHtmlImage(u(manifest.assets.original)),
-      this._loadHtmlImage(u(manifest.assets.originalSr)),
+    this.numLayers = manifest.numLayers || 4;
+    for (let i = 0; i < this.numLayers; i++) {
+      this.layerScenes.push(new THREE.Scene());
+    }
+
+    // World dimensions scaled cleanly by orientation:
+    //  - wide-scroll (千里江山图 4.68:1): height = 2.0, width = 9.37 (full panoramic wall!)
+    //  - tall-scroll (溪山行旅图 0.50:1): width = 2.0, height = 4.01 (towering hanging scroll!)
+    //  - standard: height = 2.0, width = 2.0 * aspect
+    if (manifest.layout === "tall-scroll") {
+      this.planeW = 2.1;
+      this.planeH = this.planeW / (manifest.aspect || 0.5);
+    } else {
+      this.planeH = 2.0;
+      this.planeW = this.planeH * (manifest.aspect || 1.6);
+    }
+
+    // Load lightweight global overview + Xuan paper grain immediately
+    const [ovTex, ovImg, paperTex] = await Promise.all([
+      this._loadTexture(ovUrl(manifest.overview.image), true),
+      this._loadHtmlImage(ovUrl(manifest.overview.image)),
+      this._loadTexture(ovUrl(manifest.overview.paperGrain), false),
     ]);
+    paperTex.wrapS = THREE.RepeatWrapping;
+    paperTex.wrapT = THREE.RepeatWrapping;
+    this.paperGrainTex = paperTex;
+    this.overviewImgEl = ovImg;
 
-    paperGrainTex.wrapS = THREE.RepeatWrapping;
-    paperGrainTex.wrapT = THREE.RepeatWrapping;
-    this.origImageEl = origImg;
-    this.srImageEl = srImg;
+    // Fallback overview backdrop placed behind zones so fast scrubbing never flashes empty space
+    const ovGeo = new THREE.PlaneGeometry(this.planeW, this.planeH);
+    const ovMat = new THREE.MeshBasicMaterial({ map: ovTex, depthWrite: false, depthTest: false });
+    this.overviewMesh = new THREE.Mesh(ovGeo, ovMat);
+    this.overviewMesh.position.z = -0.35;
+    this.overviewScene.add(this.overviewMesh);
 
-    // Painting plane dimensions normalized to height = 2.0
-    const planeH = 2.0;
-    const planeW = planeH * (manifest.aspect || 1.6);
-    this.planeW = planeW;
-    this.planeH = planeH;
-
-    // Dense curved surface mesh (200 x 140 subdivisions for smooth mountain reliefs)
-    const segX = 200;
-    const segY = Math.max(96, Math.round(segX / (manifest.aspect || 1.6)));
-
-    const createUniforms = (colorTex, layerDepthTex, synthMaskTex, layerIdx, isBaseline) => ({
-      uColorTex: { value: colorTex },
-      uSrTex: { value: srTex },
-      uDetailHfTex: { value: detailHfTex },
-      uPaperGrainTex: { value: paperGrainTex },
-      uDepthTex: { value: layerDepthTex },
-      uDepthInkTex: { value: depthInkTex },
-      uDepthColorTex: { value: depthColorTex },
-      uNormalTex: { value: normalTex },
-      uWaterMaskTex: { value: waterMaskTex },
-      uSynthMaskTex: { value: synthMaskTex },
-      uResolution: { value: new THREE.Vector2(manifest.width, manifest.height) },
-      uTime: { value: 0 },
-      uDepthScale: { value: this.state.depthScale },
-      uReliefProgress: { value: 1.0 },
-      uExplodeOffset: { value: 0.0 },
-      uLayerIndex: { value: layerIdx },
-      uTotalLayers: { value: manifest.layers.length },
-      uIsBaseline: { value: isBaseline ? 1.0 : 0.0 },
-      uIsBackground: { value: isBaseline || layerIdx === 0 ? 1.0 : 0.0 },
-      uViewMode: { value: 0 },
-      uEnableSrBoost: { value: 1.0 },
-      uZoomBoost: { value: 0.0 },
-      uInpaintReveal: { value: 1.0 },
-      uEnableWater: { value: 1.0 },
-      uEnableAerial: { value: 1.0 },
-      uLightingMode: { value: 0 },
-      uContourPulse: { value: -0.3 },
-      uInkWipe: { value: 1.0 },
-      uEnableSplit: { value: 0.0 },
-      uSplitX: { value: 0.5 },
-      uClipSide: { value: 0.0 },
+    // Prepare zone metadata records (zones stream textures lazily based on camera frustum!)
+    this.zones = manifest.zones.map((zdef) => {
+      const worldX0 = (zdef.u0 - 0.5) * this.planeW;
+      const worldX1 = (zdef.u1 - 0.5) * this.planeW;
+      // Image v0=top(0)..v1=bottom(1) -> World Y=+planeH/2 .. -planeH/2
+      const worldYTop = (0.5 - zdef.v0) * this.planeH;
+      const worldYBot = (0.5 - zdef.v1) * this.planeH;
+      return {
+        def: zdef,
+        worldX0,
+        worldX1,
+        worldYBot,
+        worldYTop,
+        centerX: 0.5 * (worldX0 + worldX1),
+        centerY: 0.5 * (worldYBot + worldYTop),
+        width: worldX1 - worldX0,
+        height: worldYTop - worldYBot,
+        status: "unloaded", // "unloaded" | "loading-base" | "base" | "loading-uhd" | "uhd"
+        uhdBlend: 0.0,
+        baseTextures: [],
+        uhdTextures: [],
+        layerMeshes: [],
+        baselineMesh: null,
+        baseOrigImg: null,
+        uhdImgEl: null,
+      };
     });
 
-    // ---- 1. Control Group A: Baseline Single Continuous Depth Mesh ----
-    const baseGeo = new THREE.PlaneGeometry(planeW, planeH, segX, segY);
-    const baseMat = new THREE.ShaderMaterial({
-      vertexShader: LAYER_VERTEX_SHADER,
-      fragmentShader: LAYER_FRAGMENT_SHADER,
-      uniforms: createUniforms(origTex, depthTex, inpaintAllTex, 0, true),
-      transparent: false,
-      side: THREE.DoubleSide,
-    });
-    this.baselineMesh = new THREE.Mesh(baseGeo, baseMat);
-    this.baselineGroup.add(this.baselineMesh);
-
-    // ---- 2. Layered Meshes (Ours: LaMa & Control Group B: Traditional) ----
-    const layerTextures = await Promise.all(
-      manifest.layers.map(async (layer) => {
-        const [oursTex, tradTex, lDepthTex, synthTex] = await Promise.all([
-          this._loadTexture(u(layer.oursTexture), true),
-          this._loadTexture(u(layer.tradTexture), true),
-          this._loadTexture(u(layer.depthTexture), false),
-          this._loadTexture(u(layer.synthMask), false),
-        ]);
-        return { layer, oursTex, tradTex, lDepthTex, synthTex };
-      })
-    );
-
-    layerTextures.forEach(({ layer, oursTex, tradTex, lDepthTex, synthTex }, idx) => {
-      const geo = new THREE.PlaneGeometry(planeW, planeH, segX, segY);
-      const mat = new THREE.ShaderMaterial({
-        vertexShader: LAYER_VERTEX_SHADER,
-        fragmentShader: LAYER_FRAGMENT_SHADER,
-        uniforms: createUniforms(oursTex, lDepthTex, synthTex, idx, false),
-        transparent: idx > 0,
-        depthWrite: true,
-        side: THREE.DoubleSide,
-      });
-      const mesh = new THREE.Mesh(geo, mat);
-      mesh.renderOrder = idx;
-      mesh.userData = { oursTex, tradTex, depthMean: layer.depthMean, index: idx };
-      this.layeredGroup.add(mesh);
-      this.layerMeshes.push(mesh);
-    });
-
-    // ---- 3. Inter-Layer Volumetric Flowing Ink Mist ----
-    const mistColor = manifest.style === "blue-green"
-      ? new THREE.Color(0xe6dfd0)
-      : new THREE.Color(0xede8dc);
-    const numLayers = manifest.layers.length;
-    for (let i = 0; i < numLayers - 1; i++) {
-      const dMid = 0.5 * (manifest.layers[i].depthMean + manifest.layers[i + 1].depthMean);
-      const mistGeo = new THREE.PlaneGeometry(planeW * 1.06, planeH * 0.92);
+    // Inter-layer volumetric mist planes spanning the scroll
+    const mistColor = manifest.style === "blue-green" ? new THREE.Color(0xe5decb) : new THREE.Color(0xede7da);
+    for (let i = 0; i < this.numLayers - 1; i++) {
+      const sc = new THREE.Scene();
+      const mistGeo = new THREE.PlaneGeometry(this.planeW * 1.02, this.planeH * 0.94);
       const mistMat = new THREE.ShaderMaterial({
         vertexShader: MIST_VERTEX_SHADER,
         fragmentShader: MIST_FRAGMENT_SHADER,
         uniforms: {
           uTime: { value: 0 },
-          uOpacity: { value: 0.22 - i * 0.04 },
-          uSeed: { value: i * 1.37 + 0.5 },
+          uOpacity: { value: 0.16 - i * 0.03 },
+          uSeed: { value: i * 1.37 + 0.4 },
           uColor: { value: mistColor },
         },
         transparent: true,
         depthWrite: false,
+        depthTest: false,
       });
       const mistMesh = new THREE.Mesh(mistGeo, mistMat);
-      mistMesh.userData = { baseDepth: dMid, layerIdx: i + 0.5 };
-      mistMesh.renderOrder = 20 + i;
-      this.mistGroup.add(mistMesh);
-      this.mistMeshes.push(mistMesh);
+      mistMesh.userData = { layerIdx: i + 0.5 };
+      sc.add(mistMesh);
+      this.mistScenes.push(sc);
     }
 
-    // ---- 4. 3D Depth-Occluded Distant Birds & Drifting Pine Needles ----
-    this._buildLivingElements(planeW, planeH);
+    this._buildLivingElements();
 
-    // Trigger opening 2D -> 3D relief entrance
+    // Smart initial framing: frame a gorgeous full museum window (not zoomed out into a thin strip!)
+    if (manifest.layout === "wide-scroll") {
+      // Start centered on the majestic central peaks & approaching the Pavilion Bridge
+      this.camHome = { yaw: 0.04, pitch: 0.01, zoom: 1.08, panX: this.planeW * 0.10, panY: 0.0 };
+    } else if (manifest.layout === "tall-scroll") {
+      // Frame the mid-lower heart of the monumental vertical scroll
+      this.camHome = { yaw: 0.0, pitch: 0.0, zoom: 1.08, panX: 0.0, panY: -this.planeH * 0.08 };
+    } else {
+      this.camHome = { yaw: 0.0, pitch: 0.0, zoom: 1.05, panX: 0.0, panY: 0.0 };
+    }
+
+    this.camTarget = { ...this.camHome };
+    this.camCurrent = { ...this.camHome };
+    this._clampPan();
+
+    // Immediately load initial visible zone(s) before hiding loading screen
+    await this._updateZoneStreaming(true);
+
     this.state.reliefProgress = 0.0;
     this.state.targetRelief = 1.0;
-    this.resetCamera();
     this.triggerInkWipe();
   }
 
-  _buildLivingElements(planeW, planeH) {
-    // Silhouette birds soaring through mid-far valley (will be genuinely occluded by foreground peaks!)
+  // ---- Partitioned Zone Streaming Lifecycle ----
+
+  _zoneDistanceToViewport(z) {
+    const { visW, visH } = this.getPanBounds(this.camCurrent.zoom);
+    const vx0 = this.camCurrent.panX - visW * 0.58;
+    const vx1 = this.camCurrent.panX + visW * 0.58;
+    const vy0 = this.camCurrent.panY - visH * 0.58;
+    const vy1 = this.camCurrent.panY + visH * 0.58;
+
+    const dx = Math.max(0, z.worldX0 - vx1, vx0 - z.worldX1);
+    const dy = Math.max(0, z.worldYBot - vy1, vy0 - z.worldYTop);
+    const distToCenter = Math.hypot(z.centerX - this.camCurrent.panX, z.centerY - this.camCurrent.panY);
+    const visible = dx === 0 && dy === 0;
+    return { visible, gap: Math.hypot(dx, dy), distToCenter };
+  }
+
+  async _updateZoneStreaming(awaitInitial = false) {
+    if (!this.zones.length) return;
+    const loadPromises = [];
+    const { visW, visH } = this.getPanBounds(this.camCurrent.zoom);
+    const prefetchMargin = Math.max(visW, visH) * 0.72;
+    const evictMargin = Math.max(visW, visH) * 1.85;
+
+    for (const z of this.zones) {
+      const { visible, gap } = this._zoneDistanceToViewport(z);
+      const wantBase = visible || gap < prefetchMargin;
+      // Stream UHD detail whenever a zone is visible and either zoomed in or actively focused
+      const wantUhd = visible && (this.camCurrent.zoom >= 1.18 || this.zones.length <= 2);
+
+      if (wantBase && z.status === "unloaded") {
+        const p = this._loadZoneBase(z);
+        if (awaitInitial && visible) loadPromises.push(p);
+      } else if (wantUhd && z.status === "base") {
+        this._loadZoneUhd(z);
+      } else if (!visible && gap > evictMargin && (z.status === "base" || z.status === "uhd")) {
+        // Evict distant off-screen zone textures to keep GPU memory crisp!
+        this._evictZoneBase(z);
+      } else if (!visible && z.status === "uhd") {
+        // Downgrade non-visible neighbor back to base resolution
+        this._evictZoneUhd(z);
+      }
+    }
+
+    if (awaitInitial && loadPromises.length) {
+      await Promise.all(loadPromises);
+    }
+  }
+
+  async _loadZoneBase(z) {
+    if (z.status !== "unloaded") return;
+    z.status = "loading-base";
+    const zBase = `${this.baseUrl}/zones/${z.def.id}`;
+    const u = (f) => `${zBase}/${f}${this._cacheBust}`;
+    const myManifest = this.manifest;
+
+    try {
+      const [origTex, depthTex, depthInkTex, depthColorTex, normalTex, waterTex, synthAllTex, origImg] =
+        await Promise.all([
+          this._loadTexture(u(z.def.assets.original), true),
+          this._loadTexture(u(z.def.assets.depth), false),
+          this._loadTexture(u(z.def.assets.depthInk), true),
+          this._loadTexture(u(z.def.assets.depthColor), true),
+          this._loadTexture(u(z.def.assets.normal), false),
+          this._loadTexture(u(z.def.assets.waterMask), false),
+          this._loadTexture(u(z.def.assets.inpaintMaskAll), false),
+          this._loadHtmlImage(u(z.def.assets.original)),
+        ]);
+
+      const layerPack = await Promise.all(
+        z.def.layers.map(async (l) => {
+          const [oursTex, tradTex, lDepthTex, synthTex] = await Promise.all([
+            this._loadTexture(u(l.oursTexture), true),
+            this._loadTexture(u(l.tradTexture), true),
+            this._loadTexture(u(l.depthTexture), false),
+            this._loadTexture(u(l.synthMask), false),
+          ]);
+          return { l, oursTex, tradTex, lDepthTex, synthTex };
+        })
+      );
+
+      // Abort if user switched scenes while loading
+      if (this.manifest !== myManifest) {
+        [origTex, depthTex, depthInkTex, depthColorTex, normalTex, waterTex, synthAllTex].forEach((t) => t.dispose());
+        layerPack.forEach((p) => {
+          p.oursTex.dispose();
+          p.tradTex.dispose();
+          p.lDepthTex.dispose();
+          p.synthTex.dispose();
+        });
+        return;
+      }
+
+      z.baseTextures = [origTex, depthTex, depthInkTex, depthColorTex, normalTex, waterTex, synthAllTex];
+      layerPack.forEach((p) => z.baseTextures.push(p.oursTex, p.tradTex, p.lDepthTex, p.synthTex));
+      z.baseOrigImg = origImg;
+
+      const segX = 160;
+      const segY = Math.max(96, Math.round((segX * z.height) / Math.max(0.2, z.width)));
+      const fadeVec = new THREE.Vector4(z.def.fadeLeft, z.def.fadeRight, z.def.fadeTop, z.def.fadeBottom);
+
+      const makeUniforms = (colorTex, lDepthTex, synthTex, layerIdx, isBaseline) => ({
+        uColorTex: { value: colorTex },
+        uSrTex: { value: origTex }, // upgraded seamlessly once UHD streams in
+        uDetailHfTex: { value: this.paperGrainTex }, // placeholder until UHD HF streams in
+        uPaperGrainTex: { value: this.paperGrainTex },
+        uDepthTex: { value: lDepthTex },
+        uDepthInkTex: { value: depthInkTex },
+        uDepthColorTex: { value: depthColorTex },
+        uNormalTex: { value: normalTex },
+        uWaterMaskTex: { value: waterTex },
+        uSynthMaskTex: { value: synthTex },
+        uZoneFade: { value: fadeVec },
+        uTime: { value: 0 },
+        uDepthScale: { value: this.state.depthScale },
+        uReliefProgress: { value: this.state.reliefProgress },
+        uExplodeOffset: { value: this.state.explode },
+        uLayerIndex: { value: layerIdx },
+        uTotalLayers: { value: this.numLayers },
+        uIsBaseline: { value: isBaseline ? 1.0 : 0.0 },
+        uIsBackground: { value: isBaseline || layerIdx === 0 ? 1.0 : 0.0 },
+        uViewMode: { value: 0 },
+        uEnableSrBoost: { value: 1.0 },
+        uUhdLoaded: { value: 0.0 },
+        uZoomBoost: { value: 0.0 },
+        uInpaintReveal: { value: 1.0 },
+        uEnableWater: { value: 1.0 },
+        uEnableAerial: { value: 1.0 },
+        uLightingMode: { value: 0 },
+        uContourPulse: { value: -0.3 },
+        uInkWipe: { value: 1.0 },
+        uEnableSplit: { value: 0.0 },
+        uSplitX: { value: 0.5 },
+        uClipSide: { value: 0.0 },
+      });
+
+      // Control Group A: Baseline Single Mesh for this zone
+      const bGeo = new THREE.PlaneGeometry(z.width, z.height, segX, segY);
+      const bMat = new THREE.ShaderMaterial({
+        vertexShader: LAYER_VERTEX_SHADER,
+        fragmentShader: LAYER_FRAGMENT_SHADER,
+        uniforms: makeUniforms(origTex, depthTex, synthAllTex, 0, true),
+        transparent: true, // Needed for seamless zone-edge feathering
+        depthTest: true,
+        depthWrite: true,
+        side: THREE.DoubleSide,
+      });
+      const bMesh = new THREE.Mesh(bGeo, bMat);
+      bMesh.position.set(z.centerX, z.centerY, 0);
+      this.baselineScene.add(bMesh);
+      z.baselineMesh = bMesh;
+
+      // Layered curved surfaces (Ours & Traditional) placed into dedicated layer buckets
+      z.layerMeshes = layerPack.map((p, idx) => {
+        const geo = new THREE.PlaneGeometry(z.width, z.height, segX, segY);
+        const mat = new THREE.ShaderMaterial({
+          vertexShader: LAYER_VERTEX_SHADER,
+          fragmentShader: LAYER_FRAGMENT_SHADER,
+          uniforms: makeUniforms(p.oursTex, p.lDepthTex, p.synthTex, idx, false),
+          transparent: true,
+          // Crucial: within a single layer bucket, depthTest+depthWrite ensures valid 3D self-occlusion,
+          // while clearing depth buffer between layer buckets eliminates ALL cross-layer halo fringes!
+          depthTest: true,
+          depthWrite: idx === 0,
+          side: THREE.DoubleSide,
+        });
+        const mesh = new THREE.Mesh(geo, mat);
+        mesh.position.set(z.centerX, z.centerY, 0);
+        mesh.userData = { oursTex: p.oursTex, tradTex: p.tradTex, index: idx };
+        this.layerScenes[idx].add(mesh);
+        return mesh;
+      });
+
+      z.status = "base";
+    } catch (err) {
+      console.warn(`Zone ${z.def.id} base load failed:`, err);
+      z.status = "unloaded";
+    }
+  }
+
+  async _loadZoneUhd(z) {
+    if (z.status !== "base") return;
+    z.status = "loading-uhd";
+    const zBase = `${this.baseUrl}/zones/${z.def.id}`;
+    const u = (f) => `${zBase}/${f}${this._cacheBust}`;
+    const myManifest = this.manifest;
+
+    try {
+      const [uhdTex, hfTex, uhdImg] = await Promise.all([
+        this._loadTexture(u(z.def.assets.originalSr), true),
+        this._loadTexture(u(z.def.assets.detailHf), false),
+        this._loadHtmlImage(u(z.def.assets.originalSr)),
+      ]);
+
+      if (this.manifest !== myManifest || z.status === "unloaded") {
+        uhdTex.dispose();
+        hfTex.dispose();
+        return;
+      }
+
+      z.uhdTextures = [uhdTex, hfTex];
+      z.uhdImgEl = uhdImg;
+      z.uhdBlend = 0.0;
+
+      const allMeshes = z.baselineMesh ? [z.baselineMesh, ...z.layerMeshes] : z.layerMeshes;
+      allMeshes.forEach((m) => {
+        m.material.uniforms.uSrTex.value = uhdTex;
+        m.material.uniforms.uDetailHfTex.value = hfTex;
+      });
+      z.status = "uhd";
+    } catch (err) {
+      console.warn(`Zone ${z.def.id} UHD load failed:`, err);
+      z.status = "base";
+    }
+  }
+
+  _evictZoneUhd(z) {
+    if (z.uhdTextures.length) {
+      const origTex = z.baseTextures[0];
+      const allMeshes = z.baselineMesh ? [z.baselineMesh, ...z.layerMeshes] : z.layerMeshes;
+      allMeshes.forEach((m) => {
+        if (origTex) m.material.uniforms.uSrTex.value = origTex;
+        m.material.uniforms.uUhdLoaded.value = 0.0;
+      });
+      z.uhdTextures.forEach((t) => t.dispose());
+      z.uhdTextures = [];
+      z.uhdImgEl = null;
+      z.uhdBlend = 0.0;
+      if (z.status === "uhd") z.status = "base";
+    }
+  }
+
+  _evictZoneBase(z) {
+    this._evictZoneUhd(z);
+    if (z.baselineMesh) {
+      this.baselineScene.remove(z.baselineMesh);
+      z.baselineMesh.geometry.dispose();
+      z.baselineMesh.material.dispose();
+      z.baselineMesh = null;
+    }
+    z.layerMeshes.forEach((m, idx) => {
+      if (this.layerScenes[idx]) this.layerScenes[idx].remove(m);
+      m.geometry.dispose();
+      m.material.dispose();
+    });
+    z.layerMeshes = [];
+    z.baseTextures.forEach((t) => t.dispose());
+    z.baseTextures = [];
+    z.baseOrigImg = null;
+    z.status = "unloaded";
+  }
+
+  _buildLivingElements() {
     const birdMat = new THREE.MeshBasicMaterial({
       color: 0x26292b,
       transparent: true,
       opacity: 0.72,
       side: THREE.DoubleSide,
+      depthTest: false,
+      depthWrite: false,
     });
-
-    for (let i = 0; i < 6; i++) {
+    const birdCount = Math.max(6, Math.round(this.planeW * 2.5));
+    for (let i = 0; i < birdCount; i++) {
       const bird = new THREE.Group();
       const wingGeo = new THREE.BufferGeometry();
       wingGeo.setAttribute(
         "position",
-        new THREE.Float32BufferAttribute([0, 0, 0, 0.032, 0.009, 0, 0.015, -0.003, 0], 3)
+        new THREE.Float32BufferAttribute([0, 0, 0, 0.028, 0.008, 0, 0.014, -0.003, 0], 3)
       );
       const leftWing = new THREE.Mesh(wingGeo, birdMat);
       const rightWing = new THREE.Mesh(wingGeo, birdMat);
       rightWing.scale.x = -1;
       bird.add(leftWing, rightWing);
-
-      const scale = 0.55 + Math.random() * 0.55;
-      bird.scale.setScalar(scale);
+      bird.scale.setScalar(0.5 + Math.random() * 0.5);
       bird.userData = {
         leftWing,
         rightWing,
-        speed: 0.09 + Math.random() * 0.06,
+        speed: 0.08 + Math.random() * 0.06,
         phase: Math.random() * Math.PI * 2,
-        baseY: 0.25 + Math.random() * 0.45,
-        startX: -planeW * 0.55 + Math.random() * planeW,
-        depthZ: -0.08 + Math.random() * 0.14, // mid-far depth so near trees/peaks occlude them
+        baseY: (0.12 + Math.random() * 0.34) * this.planeH,
       };
-      bird.position.set(bird.userData.startX, bird.userData.baseY, bird.userData.depthZ);
-      this.lifeGroup.add(bird);
+      bird.position.set((Math.random() - 0.5) * this.planeW, bird.userData.baseY, 0.0);
+      this.birdsScene.add(bird);
       this.birds.push(bird);
     }
 
-    // Foreground drifting pine needles / ink specks
-    const count = 42;
+    const count = Math.max(36, Math.round(this.planeW * 16));
     const positions = new Float32Array(count * 3);
     const velocities = [];
     for (let i = 0; i < count; i++) {
-      positions[i * 3] = (Math.random() - 0.5) * planeW * 1.1;
-      positions[i * 3 + 1] = (Math.random() - 0.5) * planeH;
-      positions[i * 3 + 2] = 0.22 + Math.random() * 0.22;
+      positions[i * 3] = (Math.random() - 0.5) * this.planeW;
+      positions[i * 3 + 1] = (Math.random() - 0.5) * this.planeH;
+      positions[i * 3 + 2] = 0.24 + Math.random() * 0.16;
       velocities.push({
-        vx: 0.035 + Math.random() * 0.04,
-        vy: -0.035 - Math.random() * 0.035,
+        vx: 0.03 + Math.random() * 0.04,
+        vy: -0.03 - Math.random() * 0.03,
         phase: Math.random() * Math.PI * 2,
       });
     }
@@ -497,17 +752,22 @@ export class GuofengSceneEngine {
     pGeo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
     const pMat = new THREE.PointsMaterial({
       color: 0x3b483d,
-      size: 0.018,
+      size: 0.015,
       transparent: true,
-      opacity: 0.55,
+      opacity: 0.48,
+      depthTest: false,
       depthWrite: false,
     });
     this.petals = new THREE.Points(pGeo, pMat);
-    this.petals.userData = { velocities, planeW, planeH };
-    this.lifeGroup.add(this.petals);
+    this.petals.userData = { velocities };
+    this.petalsScene.add(this.petals);
   }
 
   // ---- Public State Setters ----
+
+  setInteractionMode(mode) {
+    this.state.interactionMode = mode === "orbit" ? "orbit" : "pan";
+  }
 
   setViewMode(mode) {
     if (this.state.viewMode !== mode) {
@@ -551,7 +811,7 @@ export class GuofengSceneEngine {
   }
 
   setDepthScale(val) {
-    this.state.depthScale = THREE.MathUtils.clamp(val, 0.15, 0.95);
+    this.state.depthScale = THREE.MathUtils.clamp(val, 0.15, 0.90);
   }
 
   setEnableSrBoost(v) {
@@ -584,7 +844,7 @@ export class GuofengSceneEngine {
   }
 
   resetCamera() {
-    this.camTarget = { yaw: 0, pitch: 0, zoom: 1.05, panX: 0, panY: 0 };
+    this.camTarget = { ...this.camHome };
   }
 
   playCinematic(presetKey) {
@@ -598,21 +858,38 @@ export class GuofengSceneEngine {
     this.activeCinematic = null;
   }
 
+  getZoneStates() {
+    return this.zones.map((z) => ({
+      id: z.def.id,
+      index: z.def.index,
+      u0: z.def.u0,
+      u1: z.def.u1,
+      v0: z.def.v0,
+      v1: z.def.v1,
+      status: z.status,
+    }));
+  }
+
+  getViewportNormalizedRect() {
+    const { visW, visH } = this.getPanBounds(this.camCurrent.zoom);
+    const u0 = THREE.MathUtils.clamp((this.camCurrent.panX - visW * 0.5) / this.planeW + 0.5, 0, 1);
+    const u1 = THREE.MathUtils.clamp((this.camCurrent.panX + visW * 0.5) / this.planeW + 0.5, 0, 1);
+    const v0 = THREE.MathUtils.clamp(0.5 - (this.camCurrent.panY + visH * 0.5) / this.planeH, 0, 1);
+    const v1 = THREE.MathUtils.clamp(0.5 - (this.camCurrent.panY - visH * 0.5) / this.planeH, 0, 1);
+    return { u0, u1, v0, v1 };
+  }
+
   // ---- Built-in 60FPS WebM Video Recorder ----
 
   startRecording(onStop) {
     if (this.isRecording) return false;
     const stream = this.canvas.captureStream(60);
-    const mimeCandidates = [
-      "video/webm;codecs=vp9",
-      "video/webm;codecs=vp8",
-      "video/webm",
-    ];
+    const mimeCandidates = ["video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"];
     const mimeType = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || "";
     this.recordedChunks = [];
     this.mediaRecorder = new MediaRecorder(stream, {
       mimeType: mimeType || undefined,
-      videoBitsPerSecond: 14_000_000, // Crisp 14 Mbps 60FPS video
+      videoBitsPerSecond: 16_000_000,
     });
     this.mediaRecorder.ondataavailable = (e) => {
       if (e.data && e.data.size > 0) this.recordedChunks.push(e.data);
@@ -635,12 +912,9 @@ export class GuofengSceneEngine {
   }
 
   stopRecording() {
-    if (this.mediaRecorder && this.isRecording) {
-      this.mediaRecorder.stop();
-    }
+    if (this.mediaRecorder && this.isRecording) this.mediaRecorder.stop();
   }
 
-  /** Capture center zoomed viewport crop as base64 JPEG for local 4060 ROI super-resolution. */
   captureCenterRoiDataUrl(cropSize = 360) {
     const srcW = this.canvas.width;
     const srcH = this.canvas.height;
@@ -650,90 +924,65 @@ export class GuofengSceneEngine {
     const tmp = document.createElement("canvas");
     tmp.width = size;
     tmp.height = size;
-    const ctx = tmp.getContext("2d");
-    ctx.drawImage(this.canvas, sx, sy, size, size, 0, 0, size, size);
+    tmp.getContext("2d").drawImage(this.canvas, sx, sy, size, size, 0, 0, size, size);
     return tmp.toDataURL("image/jpeg", 0.94);
   }
 
-  /** Draw the Guofeng Circular Loupe comparing raw low-res zoom (left) vs dynamic SR (right). */
+  /** Draw the Guofeng Circular Loupe using the active center zone's Base vs Streamed UHD image. */
   renderLoupe(loupeCanvas, normX = 0.5, normY = 0.5) {
-    if (!this.origImageEl || !this.srImageEl || !loupeCanvas) return;
+    if (!loupeCanvas || !this.zones.length) return;
+    // Map screen point -> world X/Y -> find matching zone
+    const { visW, visH } = this.getPanBounds(this.camCurrent.zoom);
+    const wx = this.camCurrent.panX + (normX - 0.5) * visW;
+    const wy = this.camCurrent.panY + (0.5 - normY) * visH;
+    const zone =
+      this.zones.find((z) => wx >= z.worldX0 && wx <= z.worldX1 && wy >= z.worldYBot && wy <= z.worldYTop && z.baseOrigImg) ||
+      this.zones.find((z) => z.baseOrigImg);
+    if (!zone || !zone.baseOrigImg) return;
+
+    const lowImg = zone.baseOrigImg;
+    const hiImg = zone.uhdImgEl || lowImg;
+    const uvX = THREE.MathUtils.clamp((wx - zone.worldX0) / zone.width, 0.06, 0.94);
+    const uvY = THREE.MathUtils.clamp((zone.worldYTop - wy) / zone.height, 0.06, 0.94);
+
     const ctx = loupeCanvas.getContext("2d");
     const size = loupeCanvas.width;
     const half = size / 2;
     ctx.clearRect(0, 0, size, size);
 
-    // Map screen normalized coords + current camera pan/zoom onto painting UV
-    const zoom = Math.max(1.0, this.camCurrent.zoom);
-    const uvX = THREE.MathUtils.clamp(
-      0.5 + (normX - 0.5) / zoom + this.camCurrent.panX / (this.planeW || 3.2),
-      0.08,
-      0.92
-    );
-    const uvY = THREE.MathUtils.clamp(
-      0.5 + (normY - 0.5) / zoom - this.camCurrent.panY / (this.planeH || 2.0),
-      0.08,
-      0.92
-    );
-
-    const sampleFrac = 0.085; // High magnification detail patch
-    const oW = this.origImageEl.naturalWidth;
-    const oH = this.origImageEl.naturalHeight;
-    const sW = this.srImageEl.naturalWidth;
-    const sH = this.srImageEl.naturalHeight;
-
-    // Circular clip
+    const sampleFrac = 0.14;
     ctx.save();
     ctx.beginPath();
     ctx.arc(half, half, half - 3, 0, Math.PI * 2);
     ctx.clip();
 
-    // Left half: Original low-res magnified (intentionally showing softer pixel interpolation)
+    // Left: Low-res base texture zoomed
     ctx.save();
     ctx.beginPath();
     ctx.rect(0, 0, half, size);
     ctx.clip();
-    const oCropW = oW * sampleFrac;
-    const oCropH = oCropW;
+    const oW = lowImg.naturalWidth;
+    const oH = lowImg.naturalHeight;
+    const oCrop = Math.min(oW, oH) * sampleFrac;
     ctx.imageSmoothingEnabled = false;
     ctx.filter = "blur(0.75px)";
-    ctx.drawImage(
-      this.origImageEl,
-      uvX * oW - oCropW / 2,
-      uvY * oH - oCropH / 2,
-      oCropW,
-      oCropH,
-      0,
-      0,
-      size,
-      size
-    );
+    ctx.drawImage(lowImg, uvX * oW - oCrop / 2, uvY * oH - oCrop / 2, oCrop, oCrop, 0, 0, size, size);
     ctx.restore();
 
-    // Right half: Dynamic Super-Resolution enhanced detail
+    // Right: Streamed Ultra-HD detail texture
     ctx.save();
     ctx.beginPath();
     ctx.rect(half, 0, half, size);
     ctx.clip();
-    const sCropW = sW * sampleFrac;
-    const sCropH = sCropW;
+    const sW = hiImg.naturalWidth;
+    const sH = hiImg.naturalHeight;
+    const sCrop = Math.min(sW, sH) * sampleFrac;
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = "high";
     ctx.filter = "contrast(1.06)";
-    ctx.drawImage(
-      this.srImageEl,
-      uvX * sW - sCropW / 2,
-      uvY * sH - sCropH / 2,
-      sCropW,
-      sCropH,
-      0,
-      0,
-      size,
-      size
-    );
+    ctx.drawImage(hiImg, uvX * sW - sCrop / 2, uvY * sH - sCrop / 2, sCrop, sCrop, 0, 0, size, size);
     ctx.restore();
 
-    // Center divider hairline
     ctx.strokeStyle = "rgba(232, 202, 138, 0.9)";
     ctx.lineWidth = 1.5;
     ctx.beginPath();
@@ -741,19 +990,16 @@ export class GuofengSceneEngine {
     ctx.lineTo(half, size);
     ctx.stroke();
 
-    // Crisp micro labels inside loupe
     ctx.font = '11px "Noto Serif SC", serif';
-    ctx.fillStyle = "rgba(18, 20, 22, 0.72)";
+    ctx.fillStyle = "rgba(18, 20, 22, 0.76)";
     ctx.fillRect(14, size - 32, 74, 20);
-    ctx.fillRect(half + 10, size - 32, 82, 20);
+    ctx.fillRect(half + 10, size - 32, 84, 20);
     ctx.fillStyle = "#e8dfd0";
-    ctx.fillText("原始放大", 26, size - 18);
+    ctx.fillText("基础低清", 28, size - 18);
     ctx.fillStyle = "#f0c874";
-    ctx.fillText("超分动态补强", half + 17, size - 18);
-
+    ctx.fillText("分区超清流式", half + 17, size - 18);
     ctx.restore();
 
-    // Outer bronze-gold & cinnabar double ring
     ctx.strokeStyle = "#c8a96e";
     ctx.lineWidth = 2.5;
     ctx.beginPath();
@@ -761,98 +1007,149 @@ export class GuofengSceneEngine {
     ctx.stroke();
   }
 
-  _configurePass(groupName, viewMode, splitEnabled, clipSide) {
-    const zoomBoost = THREE.MathUtils.clamp((this.camCurrent.zoom - 1.15) / 1.55, 0.0, 1.0);
+  _updateUniformsForPass(groupName, viewMode, splitEnabled, clipSide) {
+    const zoomBoost = THREE.MathUtils.clamp((this.camCurrent.zoom - 1.1) / 1.6, 0.0, 1.0);
     const useBaseline = groupName === "baseline" || viewMode === 1;
 
-    this.baselineGroup.visible = useBaseline;
-    this.layeredGroup.visible = !useBaseline;
+    for (const z of this.zones) {
+      if (z.status !== "base" && z.status !== "loading-uhd" && z.status !== "uhd") continue;
+      const apply = (mesh, isBaseline) => {
+        const u = mesh.material.uniforms;
+        u.uTime.value = this.elapsed;
+        u.uDepthScale.value = this.state.depthScale;
+        u.uReliefProgress.value = viewMode === 1 ? 0.0 : this.state.reliefProgress;
+        u.uExplodeOffset.value = this.state.explode;
+        u.uViewMode.value = viewMode;
+        u.uEnableSrBoost.value = this.state.enableSrBoost && groupName === "ours" ? 1.0 : 0.0;
+        u.uUhdLoaded.value = z.uhdBlend;
+        u.uZoomBoost.value = zoomBoost;
+        u.uInpaintReveal.value = this.state.inpaintReveal;
+        u.uEnableWater.value = this.state.enableWater ? 1.0 : 0.0;
+        u.uEnableAerial.value = this.state.enableAerial ? 1.0 : 0.0;
+        u.uLightingMode.value = this.state.lightingMode;
+        u.uContourPulse.value = this.state.contourPulse;
+        u.uInkWipe.value = this.state.inkWipe;
+        u.uEnableSplit.value = splitEnabled ? 1.0 : 0.0;
+        u.uSplitX.value = this.state.splitX;
+        u.uClipSide.value = clipSide;
+        if (!isBaseline && mesh.userData) {
+          u.uColorTex.value = groupName === "traditional" ? mesh.userData.tradTex : mesh.userData.oursTex;
+        }
+      };
+      if (z.baselineMesh) apply(z.baselineMesh, true);
+      z.layerMeshes.forEach((m) => apply(m, false));
+    }
 
-    const applyUniforms = (mesh, isBaseline) => {
-      const u = mesh.material.uniforms;
-      u.uTime.value = this.elapsed;
-      u.uDepthScale.value = this.state.depthScale;
-      u.uReliefProgress.value = viewMode === 1 ? 0.0 : this.state.reliefProgress;
-      u.uExplodeOffset.value = this.state.explode;
-      u.uViewMode.value = viewMode;
-      u.uEnableSrBoost.value = this.state.enableSrBoost && groupName === "ours" ? 1.0 : 0.0;
-      u.uZoomBoost.value = zoomBoost;
-      u.uInpaintReveal.value = this.state.inpaintReveal;
-      u.uEnableWater.value = this.state.enableWater ? 1.0 : 0.0;
-      u.uEnableAerial.value = this.state.enableAerial ? 1.0 : 0.0;
-      u.uLightingMode.value = this.state.lightingMode;
-      u.uContourPulse.value = this.state.contourPulse;
-      u.uInkWipe.value = this.state.inkWipe;
-      u.uEnableSplit.value = splitEnabled ? 1.0 : 0.0;
-      u.uSplitX.value = this.state.splitX;
-      u.uClipSide.value = clipSide;
+    return useBaseline;
+  }
 
-      if (!isBaseline && mesh.userData) {
-        u.uColorTex.value = groupName === "traditional" ? mesh.userData.tradTex : mesh.userData.oursTex;
-      }
-    };
-
-    if (this.baselineMesh) applyUniforms(this.baselineMesh, true);
-    for (const m of this.layerMeshes) applyUniforms(m, false);
-
-    // Update mist planes along exploded depth
+  _renderPass(groupName, viewMode, splitEnabled, clipSide) {
+    const useBaseline = this._updateUniformsForPass(groupName, viewMode, splitEnabled, clipSide);
     const showAtmosphere = viewMode === 0 && !useBaseline;
-    this.mistGroup.visible = this.state.enableMist && showAtmosphere;
-    if (this.mistGroup.visible) {
-      const total = this.manifest ? this.manifest.layers.length : 4;
-      for (const mist of this.mistMeshes) {
-        mist.material.uniforms.uTime.value = this.elapsed;
-        const zRelief = (mist.userData.baseDepth - 0.5) * this.state.depthScale * this.state.reliefProgress;
-        const zExp = (mist.userData.layerIdx - (total - 1) * 0.5) * this.state.explode;
-        mist.position.z = zRelief + zExp;
+
+    // 1. Lightweight overview backdrop ONLY while a visible zone is still loading
+    // (hidden once loaded and during Exploded/Split views so no flat edge ever peeks out)
+    const anyVisibleLoading = this.zones.some((z) => {
+      const { visible } = this._zoneDistanceToViewport(z);
+      return visible && (z.status === "unloaded" || z.status === "loading-base");
+    });
+    if (anyVisibleLoading && !splitEnabled && viewMode === 0 && this.state.explode < 0.01) {
+      this.renderer.render(this.overviewScene, this.camera);
+    }
+
+    if (useBaseline) {
+      this.renderer.clearDepth();
+      this.renderer.render(this.baselineScene, this.camera);
+      return;
+    }
+
+    // 2. Artifact-free strictly ordered Layer-by-Layer Depth-Cleared rendering!
+    // Clearing depth between layers guarantees ZERO cross-layer poke-through & ZERO dark alpha fringes!
+    for (let i = 0; i < this.layerScenes.length; i++) {
+      this.renderer.clearDepth();
+      this.renderer.render(this.layerScenes[i], this.camera);
+
+      // Inter-layer flowing ink mist nestled between mountain layers
+      if (showAtmosphere && this.state.enableMist && this.mistScenes[i]) {
+        const mistMesh = this.mistScenes[i].children[0];
+        if (mistMesh) {
+          mistMesh.material.uniforms.uTime.value = this.elapsed;
+          const zExp = (mistMesh.userData.layerIdx - (this.numLayers - 1) * 0.5) * this.state.explode;
+          mistMesh.position.z = zExp;
+        }
+        this.renderer.render(this.mistScenes[i], this.camera);
+      }
+
+      // Soaring valley birds placed between layer 1 and layer 2 -> genuinely occluded by foreground layers 2 & 3!
+      if (showAtmosphere && this.state.enableLife && i === 1) {
+        this.renderer.render(this.birdsScene, this.camera);
       }
     }
 
-    this.lifeGroup.visible = this.state.enableLife && showAtmosphere;
+    // Foreground drifting pine specks on top
+    if (showAtmosphere && this.state.enableLife) {
+      this.renderer.render(this.petalsScene, this.camera);
+    }
+  }
+
+  _renderAllPasses() {
+    this.renderer.clear();
+    if (!this.state.splitEnabled) {
+      this._renderPass(this.state.controlGroup, this.state.viewMode, false, 0.0);
+    } else {
+      this._renderPass(this.state.leftConfig.group, this.state.leftConfig.viewMode, true, -1.0);
+      this.renderer.clearDepth();
+      this._renderPass(this.state.rightConfig.group, this.state.rightConfig.viewMode, true, 1.0);
+    }
   }
 
   _updateLivingElements(dt) {
-    if (!this.lifeGroup.visible) return;
-    const pw = this.planeW || 3.2;
+    if (!this.state.enableLife) return;
     for (const bird of this.birds) {
       const d = bird.userData;
       bird.position.x += d.speed * dt;
-      if (bird.position.x > pw * 0.62) bird.position.x = -pw * 0.62;
-      bird.position.y = d.baseY + Math.sin(this.elapsed * 1.4 + d.phase) * 0.035;
-      const flap = Math.sin(this.elapsed * 8.5 + d.phase) * 0.55;
+      if (bird.position.x > this.planeW * 0.55) bird.position.x = -this.planeW * 0.55;
+      bird.position.y = d.baseY + Math.sin(this.elapsed * 1.4 + d.phase) * 0.03;
+      const flap = Math.sin(this.elapsed * 8.2 + d.phase) * 0.52;
       d.leftWing.rotation.z = flap;
       d.rightWing.rotation.z = -flap;
     }
-
     if (this.petals) {
       const pos = this.petals.geometry.attributes.position;
-      const { velocities, planeW, planeH } = this.petals.userData;
+      const { velocities } = this.petals.userData;
       for (let i = 0; i < velocities.length; i++) {
         const v = velocities[i];
-        let x = pos.getX(i) + (v.vx + Math.sin(this.elapsed + v.phase) * 0.015) * dt;
+        let x = pos.getX(i) + (v.vx + Math.sin(this.elapsed + v.phase) * 0.012) * dt;
         let y = pos.getY(i) + v.vy * dt;
-        if (x > planeW * 0.58) x = -planeW * 0.58;
-        if (y < -planeH * 0.55) y = planeH * 0.55;
+        if (x > this.planeW * 0.54) x = -this.planeW * 0.54;
+        if (y < -this.planeH * 0.54) y = this.planeH * 0.54;
         pos.setXY(i, x, y);
       }
       pos.needsUpdate = true;
     }
   }
 
-  _renderSceneToCurrentTarget() {
-    this.renderer.clear();
-    if (!this.state.splitEnabled) {
-      this._configurePass(this.state.controlGroup, this.state.viewMode, false, 0.0);
-      this.renderer.render(this.scene, this.camera);
-    } else {
-      // Left pass
-      this._configurePass(this.state.leftConfig.group, this.state.leftConfig.viewMode, true, -1.0);
-      this.renderer.render(this.scene, this.camera);
-      // Right pass (clear depth so right side layers sort cleanly)
-      this.renderer.clearDepth();
-      this._configurePass(this.state.rightConfig.group, this.state.rightConfig.viewMode, true, 1.0);
-      this.renderer.render(this.scene, this.camera);
+  _handleKeyboardPan(dt) {
+    if (!this.keysDown.size || this.activeCinematic) return;
+    const speed = (1.6 / Math.max(0.7, this.camTarget.zoom)) * dt;
+    let moved = false;
+    if (this.keysDown.has("a") || this.keysDown.has("arrowleft")) {
+      this.camTarget.panX -= speed;
+      moved = true;
     }
+    if (this.keysDown.has("d") || this.keysDown.has("arrowright")) {
+      this.camTarget.panX += speed;
+      moved = true;
+    }
+    if (this.keysDown.has("w") || this.keysDown.has("arrowup")) {
+      this.camTarget.panY += speed;
+      moved = true;
+    }
+    if (this.keysDown.has("s") || this.keysDown.has("arrowdown")) {
+      this.camTarget.panY -= speed;
+      moved = true;
+    }
+    if (moved) this._clampPan();
   }
 
   _animate() {
@@ -861,7 +1158,6 @@ export class GuofengSceneEngine {
     const dt = Math.min(0.05, this.clock.getDelta());
     this.elapsed += dt;
 
-    // FPS telemetry
     this._frameCount++;
     this._fpsTimer += dt;
     if (this._fpsTimer >= 0.4) {
@@ -870,7 +1166,8 @@ export class GuofengSceneEngine {
       this._fpsTimer = 0;
     }
 
-    // Active cinematic camera choreography
+    this._handleKeyboardPan(dt);
+
     if (this.activeCinematic) {
       const preset = CINEMATIC_PRESETS[this.activeCinematic];
       this.cinematicTime += dt;
@@ -881,13 +1178,14 @@ export class GuofengSceneEngine {
       }
     }
 
-    // Smooth transitions
     const damp = 1 - Math.exp(-7.5 * dt);
-    this.state.reliefProgress = THREE.MathUtils.lerp(this.state.reliefProgress, this.state.targetRelief, 1 - Math.exp(-4.0 * dt));
+    this.state.reliefProgress = THREE.MathUtils.lerp(
+      this.state.reliefProgress,
+      this.state.targetRelief,
+      1 - Math.exp(-4.0 * dt)
+    );
     this.state.explode = THREE.MathUtils.lerp(this.state.explode, this.state.targetExplode, damp);
-    if (this.state.inkWipe < 1.0) {
-      this.state.inkWipe = Math.min(1.0, this.state.inkWipe + dt * 1.85);
-    }
+    if (this.state.inkWipe < 1.0) this.state.inkWipe = Math.min(1.0, this.state.inkWipe + dt * 1.85);
     if (this.state.contourScanning) {
       this.state.contourPulse += dt * 0.58;
       if (this.state.contourPulse > 1.3) {
@@ -896,9 +1194,15 @@ export class GuofengSceneEngine {
       }
     }
 
-    // Subtle mouse hover parallax (disabled while playing cinematic)
-    const hoverYaw = this.state.hoverParallax && !this.activeCinematic ? -this.pointerNorm.x * 0.045 : 0;
-    const hoverPitch = this.state.hoverParallax && !this.activeCinematic ? this.pointerNorm.y * 0.025 : 0;
+    // Smoothly fade in UHD textures once streamed
+    for (const z of this.zones) {
+      if (z.status === "uhd" && z.uhdBlend < 1.0) {
+        z.uhdBlend = Math.min(1.0, z.uhdBlend + dt * 2.8);
+      }
+    }
+
+    const hoverYaw = this.state.hoverParallax && !this.activeCinematic ? -this.pointerNorm.x * 0.038 : 0;
+    const hoverPitch = this.state.hoverParallax && !this.activeCinematic ? this.pointerNorm.y * 0.022 : 0;
 
     this.camCurrent.yaw = THREE.MathUtils.lerp(this.camCurrent.yaw, this.camTarget.yaw + hoverYaw, damp);
     this.camCurrent.pitch = THREE.MathUtils.lerp(this.camCurrent.pitch, this.camTarget.pitch + hoverPitch, damp);
@@ -906,21 +1210,25 @@ export class GuofengSceneEngine {
     this.camCurrent.panX = THREE.MathUtils.lerp(this.camCurrent.panX, this.camTarget.panX, damp);
     this.camCurrent.panY = THREE.MathUtils.lerp(this.camCurrent.panY, this.camTarget.panY, damp);
 
-    // Position orbit camera smoothly around the painting center
-    const baseDist = 3.15 / this.camCurrent.zoom;
+    const baseDist = 3.05 / this.camCurrent.zoom;
     const cx = Math.sin(this.camCurrent.yaw) * Math.cos(this.camCurrent.pitch) * baseDist + this.camCurrent.panX;
     const cy = Math.sin(this.camCurrent.pitch) * baseDist + this.camCurrent.panY;
     const cz = Math.cos(this.camCurrent.yaw) * Math.cos(this.camCurrent.pitch) * baseDist;
     this.camera.position.set(cx, cy, cz);
     this.camera.lookAt(this.camCurrent.panX, this.camCurrent.panY, 0);
 
+    // Periodically evaluate viewport-driven partitioned zone streaming (every 180ms)
+    this._streamTimer += dt;
+    if (this._streamTimer >= 0.18) {
+      this._streamTimer = 0;
+      this._updateZoneStreaming(false);
+    }
+
     this._updateLivingElements(dt);
 
-    // Render directly or via Depth-Aware Bokeh DOF pass
     if (this.state.enableDof && this.rt) {
       this.renderer.setRenderTarget(this.rt);
-      this._renderSceneToCurrentTarget();
-
+      this._renderAllPasses();
       this.renderer.setRenderTarget(null);
       this.renderer.clear();
       this.dofMat.uniforms.uColorTex.value = this.rt.texture;
@@ -930,11 +1238,11 @@ export class GuofengSceneEngine {
       this.renderer.render(this.dofScene, this.dofCamera);
     } else {
       this.renderer.setRenderTarget(null);
-      this._renderSceneToCurrentTarget();
+      this._renderAllPasses();
     }
 
     if (this.onStateChange) {
-      const zoomBoost = THREE.MathUtils.clamp((this.camCurrent.zoom - 1.15) / 1.55, 0.0, 1.0);
+      const zoomBoost = THREE.MathUtils.clamp((this.camCurrent.zoom - 1.1) / 1.6, 0.0, 1.0);
       this.onStateChange({
         fps: this.fps,
         yawDeg: ((this.camCurrent.yaw * 180) / Math.PI).toFixed(1),
@@ -945,6 +1253,8 @@ export class GuofengSceneEngine {
         splitEnabled: this.state.splitEnabled,
         splitX: this.state.splitX,
         loupeVisible: this.state.loupeVisible,
+        zones: this.getZoneStates(),
+        viewportRect: this.getViewportNormalizedRect(),
       });
     }
   }

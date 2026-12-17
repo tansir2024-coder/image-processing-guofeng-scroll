@@ -102,6 +102,8 @@ def list_scenes() -> Dict:
             if folder.is_dir() and manifest_path.exists():
                 try:
                     data = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    if data.get("version", 1) < 2 or "zones" not in data:
+                        continue
                     data["baseUrl"] = f"/assets/scenes/{folder.name}"
                     scenes.append(data)
                 except Exception as exc:

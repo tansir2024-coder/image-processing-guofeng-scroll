@@ -20,9 +20,10 @@ web/node_modules/
 web/dist/
 npm-debug.log*
 
-# Generated user uploads / preprocessed scene packs / temp
+# Generated user uploads / preprocessed scene packs / large raw scans / temp
 assets/uploads/
 assets/scenes/
+assets/raw/*_uhd.jpg
 *.tmp
 
 # Local course notes & OS

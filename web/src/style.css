@@ -91,6 +91,33 @@ body,
   gap: 8px;
 }
 
+.mode-switch {
+  display: inline-flex;
+  background: rgba(24, 28, 31, 0.9);
+  border: 1px solid var(--ink-border);
+  border-radius: 5px;
+  padding: 2px;
+  gap: 2px;
+}
+
+.mode-btn {
+  background: transparent;
+  color: var(--paper-muted);
+  border: none;
+  border-radius: 4px;
+  padding: 4px 9px;
+  font-size: 11.5px;
+  font-family: inherit;
+  cursor: pointer;
+  transition: all 0.16s ease;
+}
+
+.mode-btn.active {
+  background: rgba(212, 178, 112, 0.24);
+  color: #fff3d6;
+  font-weight: 600;
+}
+
 .gf-select,
 .gf-btn {
   background: rgba(34, 38, 42, 0.85);
@@ -325,6 +352,122 @@ body,
 
 .loupe-canvas.hidden {
   display: none;
+}
+
+/* ---- Interactive Scroll Minimap + Zone Streaming HUD ---- */
+.minimap-dock {
+  position: fixed;
+  left: 16px;
+  bottom: 44px;
+  background: rgba(18, 21, 24, 0.86);
+  border: 1px solid var(--ink-border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  backdrop-filter: blur(10px);
+  z-index: 24;
+  max-width: min(560px, calc(100vw - 348px));
+  transition: opacity 0.35s ease;
+}
+
+.minimap-dock.hidden {
+  display: none;
+}
+
+.minimap-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+
+.minimap-title {
+  font-size: 11px;
+  color: var(--gold);
+  letter-spacing: 0.8px;
+  white-space: nowrap;
+}
+
+.zone-pills {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.zone-pill {
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 10px;
+  padding: 1.5px 6px;
+  border-radius: 3px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--paper-muted);
+}
+
+.zone-pill.base {
+  border-color: rgba(92, 145, 134, 0.65);
+  background: rgba(92, 145, 134, 0.22);
+  color: #bcece1;
+}
+
+.zone-pill.uhd {
+  border-color: rgba(212, 178, 112, 0.85);
+  background: rgba(212, 178, 112, 0.25);
+  color: #ffe8b0;
+}
+
+.zone-pill.loading {
+  border-color: rgba(240, 180, 90, 0.55);
+  color: #f3c87b;
+}
+
+.minimap-track {
+  position: relative;
+  height: 76px;
+  border-radius: 4px;
+  overflow: hidden;
+  border: 1px solid rgba(212, 194, 158, 0.28);
+  cursor: pointer;
+  background: #101214;
+}
+
+.minimap-track.tall {
+  width: 92px;
+  height: 158px;
+}
+
+.minimap-track img {
+  width: 100%;
+  height: 100%;
+  object-fit: fill;
+  display: block;
+}
+
+.minimap-zones {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.minimap-zone-box {
+  position: absolute;
+  border: 1px dashed rgba(212, 178, 112, 0.25);
+  box-sizing: border-box;
+}
+
+.minimap-zone-box.uhd {
+  background: rgba(212, 178, 112, 0.07);
+  border-color: rgba(212, 178, 112, 0.55);
+}
+
+.minimap-viewport {
+  position: absolute;
+  border: 2px solid #f0cb7e;
+  background: rgba(240, 203, 126, 0.14);
+  box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.36);
+  pointer-events: none;
+  border-radius: 2px;
 }
 
 /* ---- Right Control Panel ---- */
