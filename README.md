@@ -61,12 +61,15 @@ npm run build
 cd ..
 ```
 
-### 2) 一键拉取权重与生成示例场景包
+### 2) 一键拉取全部 v5 核心权重与烘焙 4 幅极高清名画
 ```bash
-# 使用国内高速镜像（ModelScope / hf-mirror）拉取 Depth-Anything-V2-Base / big-lama / RealESRGAN_x2plus
+# 自动从国内镜像（ModelScope / hf-mirror）与 GitHub Release 拉取：
+#   - Depth-Anything-V2-Large + LaMa (big-lama.pt) + RealESRGAN_x2plus
+#   - SD 1.5 FP16（视角受限窄带高频补全 + 局部高频纹理细化）
+#   - 微调故宫 CLPD 14 类 SegFormer-B5 权重（来自本仓库 Release v5.0-weights）
 python scripts/download_models.py
 
-# 预处理默认两幅互补风格古画局部（青绿重彩 + 水墨留白）
+# 自动拉取 4 幅博物馆真迹（千里江山图 / 溪山行旅图 / 早春图 / 沈周·亭柳图）并完成 v5 自适应分层烘焙
 python scripts/build_samples.py
 ```
 
