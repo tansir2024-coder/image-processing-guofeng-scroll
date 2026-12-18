@@ -54,15 +54,15 @@ def main() -> None:
     assert r_schema.status_code == 200, r_schema.text
     schema = r_schema.json()
     print("COMPOSABLE SCHEMA:", len(schema["estimators"]), "estimators,", len(schema["modifiers"]), "modifiers,", len(schema["presets"]), "presets")
-    assert len(schema["estimators"]) == 4 and len(schema["modifiers"]) >= 7
+    assert len(schema["estimators"]) >= 1 and len(schema["modifiers"]) >= 5
 
-    # Live compose-depth test (stacking teammate + CLPD + ours dynamically!)
+    # Live compose-depth test (stacking CLPD + teammate core dynamically!)
     r_comp = client.post(
         f"/api/scenes/{s0['id']}/compose-depth",
         json={
             "preset": "optimal_fusion",
-            "weights": {"m1_vit": 0.35, "m2_depthpro": 0.10, "m3_semantic": 0.35, "m4_domain_bridge": 0.20},
-            "modifiers": ["clpd_sky_water", "clpd_tree_anchor", "clpd_arch_boost", "tm_void_prior", "tm_contact_order", "sanyuan_guided"],
+            "weights": {"m1_vit": 1.0},
+            "modifiers": ["clpd_sky_water", "clpd_tree_anchor", "clpd_arch_boost", "tm_void_prior", "tm_contact_order"],
             "rebuildLayers": False,
         },
     )

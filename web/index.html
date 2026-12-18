@@ -115,61 +115,69 @@
             <button class="gf-btn full" id="btn-reset-cam" style="margin-top:6px;">⟲ 复位视角 (双击画布)</button>
           </section>
 
-          <!-- 2. Composable & Stackable Multi-Method Workbench (Ours + Teammate + CLPD + DomainBridge) -->
+          <!-- 2. Adaptive Spatial Layering & Render Paradigm (Apple Cutout vs 2.5D Sharp vs Continuous) -->
           <section class="panel-sec">
             <div class="sec-head-row">
-              <h3>可叠加算法工坊（我方 + 队友融合）</h3>
-              <span id="compose-badge" class="compose-badge">就绪</span>
+              <h3>立体分层形态（自适应分层）</h3>
+              <span id="layer-k-badge" class="compose-badge">自适应 5 层</span>
+            </div>
+            <div class="btn-grid cols-3" id="render-style-btns">
+              <button class="chip active" data-rstyle="2" title="锐利笔墨断层 + 逐层独立微浮雕 + 连续水面">2.5D 断层</button>
+              <button class="chip" data-rstyle="1" title="类苹果手机空间分层：纯锐利纸雕立牌视差，零拉伸">苹果分层</button>
+              <button class="chip" data-rstyle="0" title="传统连续立体浮雕曲面（对照组）">连续立体</button>
+            </div>
+            <div class="slider-row">
+              <span>层间断层</span>
+              <input type="range" id="rng-gap" min="0" max="0.45" step="0.01" value="0.18" />
+              <em id="val-gap">0.18</em>
+            </div>
+            <div class="slider-row">
+              <span>层内浮雕</span>
+              <input type="range" id="rng-local-relief" min="0" max="1" step="0.02" value="0.52" />
+              <em id="val-local-relief">52%</em>
+            </div>
+            <div class="slider-row">
+              <span>立体深度</span>
+              <input type="range" id="rng-depth" min="0.15" max="0.90" step="0.01" value="0.46" />
+              <em id="val-depth">0.46</em>
+            </div>
+            <div class="slider-row">
+              <span>爆炸分层</span>
+              <input type="range" id="rng-explode" min="0" max="0.60" step="0.01" value="0" />
+              <em id="val-explode">0%</em>
+            </div>
+            <div class="slider-row">
+              <span>补全生长</span>
+              <input type="range" id="rng-reveal" min="0" max="1" step="0.01" value="1" />
+              <em id="val-reveal">100%</em>
+            </div>
+            <button id="btn-demo-growth" class="gf-btn full">播放「爆炸分层 + 生成补全生长」</button>
+          </section>
+
+          <!-- 3. Lean Composable Algorithm Toggles (Ours + Fine-Tuned CLPD + Teammate Core) -->
+          <section class="panel-sec">
+            <div class="sec-head-row">
+              <h3>核心算法开关（我方 + 队友融合）</h3>
+              <span id="compose-badge" class="compose-badge">5 函数激活</span>
             </div>
 
-            <!-- One-click optimal preset recipes -->
             <div class="preset-row">
               <select id="sel-compose-preset" class="gf-select sm full">
-                <option value="optimal_fusion">🌟 融合最优配置（推荐）</option>
+                <option value="optimal_fusion">🌟 v5 融合最优配置（推荐）</option>
                 <option value="teammate_classic">🤝 队友经典管线 (guhua-stereo)</option>
-                <option value="ours_semantic_v3">🏔️ 我方 v3 多模语义流</option>
-                <option value="academic_clpd_bridge">🎓 前沿语义 + 域桥接流</option>
+                <option value="clpd_semantic_only">🎓 仅 CLPD 微调语义先验</option>
                 <option value="raw_baseline">📊 原始 DAV2 基线（消融）</option>
               </select>
             </div>
 
-            <!-- Fast 165FPS GPU Depth Source Inspection -->
-            <div class="btn-grid cols-2" id="depth-method-btns" style="margin-top:6px;">
-              <button class="chip active" data-dsrc="0">当前叠加深度</button>
-              <button class="chip" data-dsrc="5">四基底GPU直融</button>
-              <button class="chip" data-dsrc="1">基底1 · ViT双尺度</button>
-              <button class="chip" data-dsrc="2">基底2 · DepthPro</button>
-              <button class="chip" data-dsrc="3">基底3 · SAM语义</button>
-              <button class="chip" data-dsrc="4">基底4 · 域桥接</button>
+            <div class="btn-grid cols-3" id="depth-method-btns" style="margin-top:6px;">
+              <button class="chip active" data-dsrc="0">逐层拼接</button>
+              <button class="chip" data-dsrc="2">全局融合</button>
+              <button class="chip" data-dsrc="1">原始ViT</button>
             </div>
 
-            <!-- Tier 1: 4 Base Estimator Weights -->
-            <div class="sub-label">基底深度权重（可自由开关归零）</div>
-            <div class="slider-row">
-              <span>ViT大</span>
-              <input type="range" id="rng-w1" min="0" max="1" step="0.05" value="0.35" />
-              <em id="val-w1">35%</em>
-            </div>
-            <div class="slider-row">
-              <span>Pro锐</span>
-              <input type="range" id="rng-w2" min="0" max="1" step="0.05" value="0.10" />
-              <em id="val-w2">10%</em>
-            </div>
-            <div class="slider-row">
-              <span>SAM</span>
-              <input type="range" id="rng-w3" min="0" max="1" step="0.05" value="0.35" />
-              <em id="val-w3">35%</em>
-            </div>
-            <div class="slider-row">
-              <span>域桥接</span>
-              <input type="range" id="rng-w4" min="0" max="1" step="0.05" value="0.20" />
-              <em id="val-w4">20%</em>
-            </div>
-
-            <!-- Tier 2: Independently Toggleable Stackable Modifier Functions -->
-            <div class="sub-label">函数叠加开关（自由勾选组合）</div>
-            <div id="modifier-list" class="modifier-list">
-              <label class="mod-row" title="故宫 CLPD 微调 SegFormer-B5 区分天空留白、云雾与水面透视斜坡">
+            <div id="modifier-list" class="modifier-list" style="margin-top:7px;">
+              <label class="mod-row" title="故宫 CLPD 微调 SegFormer-B5 区分天空留白、云雾与水面连续透视斜坡">
                 <input type="checkbox" class="chk-mod" data-mod="clpd_sky_water" checked />
                 <span class="mod-name">CLPD 天水分域</span>
                 <span class="src-tag tag-ft">微调</span>
@@ -179,7 +187,7 @@
                 <span class="mod-name">CLPD 树根锚定</span>
                 <span class="src-tag tag-ft">微调</span>
               </label>
-              <label class="mod-row" title="对远景房屋/亭台/长桥/扁舟做实例内聚与微深度凸显">
+              <label class="mod-row" title="远景房屋/亭台/长桥/扁舟实例内聚与微深度凸显">
                 <input type="checkbox" class="chk-mod" data-mod="clpd_arch_boost" checked />
                 <span class="mod-name">CLPD 屋桥舟凸显</span>
                 <span class="src-tag tag-ft">微调</span>
@@ -189,32 +197,27 @@
                 <span class="mod-name">留白云雾压远 (VoidPrior)</span>
                 <span class="src-tag tag-tm">队友</span>
               </label>
-              <label class="mod-row" title="队友 guhua-stereo-viewer 明度/设色门控/DoG笔触密度/三远自适应融合">
-                <input type="checkbox" class="chk-mod" data-mod="tm_ink_prior" />
-                <span class="mod-name">墨色笔触先验 (InkPrior v2)</span>
-                <span class="src-tag tag-tm">队友</span>
-              </label>
               <label class="mod-row" title="队友 guhua-stereo-viewer SLIC 区域分割 + 98%分位触地行单调定序">
                 <input type="checkbox" class="chk-mod" data-mod="tm_contact_order" checked />
                 <span class="mod-name">SLIC 触地点定序</span>
                 <span class="src-tag tag-tm">队友</span>
               </label>
-              <label class="mod-row" title="我方三远纵向先验 + 中远景动态拉伸 + 墨线引导滤波">
-                <input type="checkbox" class="chk-mod" data-mod="sanyuan_guided" checked />
-                <span class="mod-name">三远拉伸与墨线引导</span>
-                <span class="src-tag tag-us">我方</span>
+              <label class="mod-row" title="队友 guhua-stereo-viewer 明度/设色门控/DoG笔触密度/三远自适应融合">
+                <input type="checkbox" class="chk-mod" data-mod="tm_ink_prior" />
+                <span class="mod-name">墨色笔触先验 (InkPrior v2)</span>
+                <span class="src-tag tag-tm">队友</span>
               </label>
             </div>
 
             <div class="btn-grid cols-2" style="margin-top:8px;">
-              <button id="btn-compose-apply" class="gf-btn accent">⚡ 实时叠加计算</button>
-              <button id="btn-compose-bake" class="gf-btn" title="用当前叠加出的最优深度重新分割并 LaMa 补全5层立体模型">🏔️ 烘焙5层模型</button>
+              <button id="btn-compose-apply" class="gf-btn accent">⚡ 实时重算深度</button>
+              <button id="btn-compose-bake" class="gf-btn" title="重新执行自适应分层 + SD1.5窄带生成 + 逐层估深">🏔️ 重新分层烘焙</button>
             </div>
-            <p id="compose-status" class="scribble-status">勾选任意函数组合并点击「实时叠加计算」即时对比最优配置</p>
+            <p id="compose-status" class="scribble-status">自由勾选函数开关并实时对照，点击「重新分层烘焙」更新立体分层</p>
 
             <div class="scribble-box">
               <label class="toggle-row">
-                <span>🖌️ 稀疏笔刷交互微调（局部精修）</span>
+                <span>🖌️ 稀疏笔刷局部微调</span>
                 <input type="checkbox" id="chk-scribble" />
               </label>
               <div id="scribble-tools" class="scribble-tools hidden">
@@ -232,13 +235,13 @@
             </div>
           </section>
 
-          <!-- 3. Ablation & Split Comparison -->
+          <!-- 4. Ablation & Split Comparison -->
           <section class="panel-sec">
             <h3>实验对照组 & 卷帘对比</h3>
             <div class="btn-grid cols-3" id="group-btns">
-              <button class="chip active" data-group="ours">完整方案</button>
-              <button class="chip" data-group="traditional">对照B 传统</button>
-              <button class="chip" data-group="baseline">对照A 单层</button>
+              <button class="chip active" data-group="ours">生成补全</button>
+              <button class="chip" data-group="traditional">传统修补</button>
+              <button class="chip" data-group="baseline">单层无补</button>
             </div>
 
             <label class="toggle-row">
@@ -250,52 +253,27 @@
               <div class="sel-pair">
                 <span>左侧</span>
                 <select id="sel-left" class="gf-select sm">
-                  <option value="ours:2:1" selected>基底1 · ViT 水墨深度</option>
-                  <option value="ours:2:2">基底2 · DepthPro 水墨深度</option>
-                  <option value="ours:2:3">基底3 · SAM语义 水墨深度</option>
-                  <option value="ours:2:4">基底4 · 域桥接 水墨深度</option>
-                  <option value="ours:5:0">CLPD 14类语义解析</option>
-                  <option value="ours:2:0">当前叠加组合 水墨深度</option>
-                  <option value="baseline:0:0">对照A · 单层无补全(3D)</option>
-                  <option value="traditional:0:0">对照B · 传统修补(3D)</option>
-                  <option value="ours:1:0">原画平面</option>
-                  <option value="ours:3:1">基底1 · ViT 伪彩深度</option>
+                  <option value="ours:0:0:1" selected>🍎 苹果式分层卡片 (3D)</option>
+                  <option value="ours:0:0:0">🌊 传统连续立体图 (3D)</option>
+                  <option value="baseline:0:0:0">对照A · 单层无补全 (3D)</option>
+                  <option value="traditional:0:0:2">对照B · 传统修补 (3D)</option>
+                  <option value="ours:2:1:2">单次全局 DAV2 水墨深度</option>
+                  <option value="ours:2:2:2">粗融合全局 水墨深度</option>
+                  <option value="ours:1:0:2">原画平面</option>
+                  <option value="ours:5:0:2">CLPD 14类语义解析</option>
                 </select>
               </div>
               <div class="sel-pair">
                 <span>右侧</span>
                 <select id="sel-right" class="gf-select sm">
-                  <option value="ours:2:0" selected>当前叠加组合 水墨深度</option>
-                  <option value="ours:3:0">当前叠加组合 伪彩深度</option>
-                  <option value="ours:0:0">当前叠加组合 (3D 立体)</option>
-                  <option value="ours:5:0">CLPD 14类语义解析</option>
-                  <option value="ours:2:3">基底3 · SAM语义 水墨深度</option>
-                  <option value="ours:2:4">基底4 · 域桥接 水墨深度</option>
-                  <option value="ours:2:5">四基底GPU直融 水墨深度</option>
+                  <option value="ours:0:0:2" selected>🏔️ 2.5D 锐利断层 (推荐)</option>
+                  <option value="ours:0:0:1">🍎 苹果式分层卡片 (3D)</option>
+                  <option value="ours:2:0:2">v5 逐层拼接 水墨深度</option>
+                  <option value="ours:3:0:2">v5 逐层拼接 伪彩深度</option>
+                  <option value="ours:5:0:2">CLPD 14类语义解析</option>
                 </select>
               </div>
             </div>
-          </section>
-
-          <!-- 3. 3D Relief, Exploded Layers & Inpaint Growth -->
-          <section class="panel-sec">
-            <h3>立体分层与补全生长</h3>
-            <div class="slider-row">
-              <span>立体深度</span>
-              <input type="range" id="rng-depth" min="0.15" max="0.90" step="0.01" value="0.46" />
-              <em id="val-depth">0.46</em>
-            </div>
-            <div class="slider-row">
-              <span>爆炸分层</span>
-              <input type="range" id="rng-explode" min="0" max="0.60" step="0.01" value="0" />
-              <em id="val-explode">0%</em>
-            </div>
-            <div class="slider-row">
-              <span>补全生长</span>
-              <input type="range" id="rng-reveal" min="0" max="1" step="0.01" value="1" />
-              <em id="val-reveal">100%</em>
-            </div>
-            <button id="btn-demo-growth" class="gf-btn full">播放「爆炸分层 + 空洞→补全生长」</button>
           </section>
 
           <!-- 4. Zoom Dynamic Detail Enhancement -->
@@ -401,12 +379,12 @@
             </div>
             <div class="field-row">
               <label class="field">
-                <span>分层数量 (2~6)</span>
-                <input type="number" id="inp-layers" min="2" max="6" value="5" />
+                <span>自适应分层 (0=自动 4~8 层)</span>
+                <input type="number" id="inp-layers" min="0" max="8" value="0" />
               </label>
               <label class="field">
-                <span>大角度外扩像素</span>
-                <input type="number" id="inp-dilation" min="32" max="120" value="64" />
+                <span>窄带生成宽度 (px)</span>
+                <input type="number" id="inp-dilation" min="24" max="72" value="44" />
               </label>
             </div>
             <div id="upload-progress-wrap" class="progress-wrap hidden">

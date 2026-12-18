@@ -132,32 +132,29 @@ minimapTrack.addEventListener("pointerup", () => (scrubbingMap = false));
 
 // ---- Helper Labels ----
 const MODE_NAMES = ["3D 立体", "原画平面", "水墨深度", "伪彩深度", "补全高亮", "CLPD 14类语义"];
-const DSRC_NAMES = ["当前叠加组合", "基底1·ViT", "基底2·DepthPro", "基底3·SAM语义", "基底4·域桥接", "四基底GPU直融"];
+const DSRC_NAMES = ["v5 逐层拼接", "原始 DAV2", "全局粗融合"];
+const RSTYLE_NAMES = ["连续立体图", "苹果式分层", "2.5D 锐利断层"];
 const GROUP_NAMES = {
-  ours: "完整方案",
+  ours: "生成补全",
   traditional: "对照B·传统修补",
   baseline: "对照A·单层无补全",
 };
 
 const COMPOSE_PRESETS = {
   optimal_fusion: {
-    weights: { m1_vit: 0.35, m2_depthpro: 0.10, m3_semantic: 0.35, m4_domain_bridge: 0.20 },
-    modifiers: ["clpd_sky_water", "clpd_tree_anchor", "clpd_arch_boost", "tm_void_prior", "tm_contact_order", "sanyuan_guided"],
+    weights: { m1_vit: 1.0 },
+    modifiers: ["clpd_sky_water", "clpd_tree_anchor", "clpd_arch_boost", "tm_void_prior", "tm_contact_order"],
   },
   teammate_classic: {
-    weights: { m1_vit: 1.0, m2_depthpro: 0.0, m3_semantic: 0.0, m4_domain_bridge: 0.0 },
+    weights: { m1_vit: 1.0 },
     modifiers: ["tm_void_prior", "tm_ink_prior", "tm_contact_order"],
   },
-  ours_semantic_v3: {
-    weights: { m1_vit: 0.30, m2_depthpro: 0.15, m3_semantic: 0.55, m4_domain_bridge: 0.0 },
-    modifiers: ["sanyuan_guided"],
-  },
-  academic_clpd_bridge: {
-    weights: { m1_vit: 0.45, m2_depthpro: 0.0, m3_semantic: 0.15, m4_domain_bridge: 0.40 },
-    modifiers: ["clpd_sky_water", "clpd_tree_anchor", "clpd_arch_boost", "sanyuan_guided"],
+  clpd_semantic_only: {
+    weights: { m1_vit: 1.0 },
+    modifiers: ["clpd_sky_water", "clpd_tree_anchor", "clpd_arch_boost"],
   },
   raw_baseline: {
-    weights: { m1_vit: 1.0, m2_depthpro: 0.0, m3_semantic: 0.0, m4_domain_bridge: 0.0 },
+    weights: { m1_vit: 1.0 },
     modifiers: [],
   },
 };
@@ -165,13 +162,14 @@ const COMPOSE_PRESETS = {
 function updateSplitLabels() {
   const fmt = (cfg) => {
     const ds = cfg.depthSource ?? 0;
+    const rs = cfg.renderStyle ?? engine.state.renderStyle;
     if (cfg.viewMode === 2 || cfg.viewMode === 3) {
-      return `${DSRC_NAMES[ds]} · ${MODE_NAMES[cfg.viewMode]}`;
+      return `${DSRC_NAMES[ds] || "深度"} · ${MODE_NAMES[cfg.viewMode]}`;
     }
-    if (cfg.viewMode === 0 && ds > 0) {
-      return `${DSRC_NAMES[ds]} (3D)`;
+    if (cfg.viewMode === 0) {
+      return cfg.group === "ours" ? RSTYLE_NAMES[rs] : GROUP_NAMES[cfg.group];
     }
-    return cfg.viewMode === 0 ? GROUP_NAMES[cfg.group] : MODE_NAMES[cfg.viewMode];
+    return MODE_NAMES[cfg.viewMode];
   };
   splitLabelLeft.textContent = fmt(engine.state.leftConfig);
   splitLabelRight.textContent = fmt(engine.state.rightConfig);
@@ -323,10 +321,52 @@ function parsePresetVal(val) {
     group: parts[0] || "ours",
     viewMode: parseInt(parts[1] || "0", 10),
     depthSource: parseInt(parts[2] || "0", 10),
+    renderStyle: parts[3] !== undefined ? parseInt(parts[3], 10) : engine.state.renderStyle,
   };
 }
 
-// ---- Composable / Stackable Function Workbench (Ours + Teammate + CLPD + DomainBridge) ----
+// ---- Render Style Switcher (Hybrid 2.5D Sharp vs Apple Spatial Cutout vs Continuous) ----
+function setRenderStyleUI(style) {
+  engine.setRenderStyle(style);
+  document.querySelectorAll("#render-style-btns button").forEach((b) => {
+    b.classList.toggle("active", parseInt(b.dataset.rstyle, 10) === style);
+  });
+  if (style === 1) {
+    $("rng-gap").value = 0.24;
+    $("val-gap").textContent = "0.24";
+    engine.setLayerGap(0.24);
+    $("rng-local-relief").value = 0.0;
+    $("val-local-relief").textContent = "0%";
+    engine.setLocalRelief(0.0);
+  } else if (style === 2) {
+    $("rng-gap").value = 0.18;
+    $("val-gap").textContent = "0.18";
+    engine.setLayerGap(0.18);
+    $("rng-local-relief").value = 0.52;
+    $("val-local-relief").textContent = "52%";
+    engine.setLocalRelief(0.52);
+  }
+}
+
+$("render-style-btns").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-rstyle]");
+  if (!btn) return;
+  setRenderStyleUI(parseInt(btn.dataset.rstyle, 10));
+});
+
+$("rng-gap").addEventListener("input", (e) => {
+  const v = parseFloat(e.target.value);
+  $("val-gap").textContent = v.toFixed(2);
+  engine.setLayerGap(v);
+});
+
+$("rng-local-relief").addEventListener("input", (e) => {
+  const v = parseFloat(e.target.value);
+  $("val-local-relief").textContent = `${Math.round(v * 100)}%`;
+  engine.setLocalRelief(v);
+});
+
+// ---- Lean Composable Algorithm Toggles (Ours + CLPD + Teammate) ----
 function setDepthSourceUI(dsrc) {
   engine.setDepthSource(dsrc);
   document.querySelectorAll("#depth-method-btns button").forEach((b) => {
@@ -340,42 +380,15 @@ $("depth-method-btns").addEventListener("click", (e) => {
   setDepthSourceUI(parseInt(btn.dataset.dsrc, 10));
 });
 
-function readBaseWeights() {
-  return {
-    m1_vit: parseFloat($("rng-w1").value),
-    m2_depthpro: parseFloat($("rng-w2").value),
-    m3_semantic: parseFloat($("rng-w3").value),
-    m4_domain_bridge: parseFloat($("rng-w4").value),
-  };
-}
-
 function readEnabledModifiers() {
   return Array.from(document.querySelectorAll(".chk-mod"))
     .filter((el) => el.checked)
     .map((el) => el.dataset.mod);
 }
 
-function syncFusionSliders(switchToLiveGpu = true) {
-  const w = readBaseWeights();
-  const s = Math.max(1e-4, w.m1_vit + w.m2_depthpro + w.m3_semantic + w.m4_domain_bridge);
-  $("val-w1").textContent = `${Math.round((w.m1_vit / s) * 100)}%`;
-  $("val-w2").textContent = `${Math.round((w.m2_depthpro / s) * 100)}%`;
-  $("val-w3").textContent = `${Math.round((w.m3_semantic / s) * 100)}%`;
-  $("val-w4").textContent = `${Math.round((w.m4_domain_bridge / s) * 100)}%`;
-  engine.setFusionWeights(w.m1_vit, w.m2_depthpro, w.m3_semantic, w.m4_domain_bridge);
-  if (switchToLiveGpu) {
-    setDepthSourceUI(5); // 165FPS live GPU 4-estimator preview!
-  }
-}
-
 function applyPresetToControls(presetKey, autoRun = false) {
   const p = COMPOSE_PRESETS[presetKey];
   if (!p) return;
-  $("rng-w1").value = p.weights.m1_vit;
-  $("rng-w2").value = p.weights.m2_depthpro;
-  $("rng-w3").value = p.weights.m3_semantic;
-  $("rng-w4").value = p.weights.m4_domain_bridge;
-  syncFusionSliders(false);
   const modSet = new Set(p.modifiers);
   document.querySelectorAll(".chk-mod").forEach((el) => {
     el.checked = modSet.has(el.dataset.mod);
@@ -384,17 +397,15 @@ function applyPresetToControls(presetKey, autoRun = false) {
 }
 
 function syncComposableUIFromManifest(manifest) {
+  const k = manifest?.numLayers || 5;
+  const kBadge = $("layer-k-badge");
+  if (kBadge) kBadge.textContent = `自适应 ${k} 层`;
+
   const ac = manifest?.activeComposition;
   if (!ac) {
     applyPresetToControls("optimal_fusion", false);
     return;
   }
-  const w = ac.weights || COMPOSE_PRESETS.optimal_fusion.weights;
-  $("rng-w1").value = w.m1_vit ?? 0.35;
-  $("rng-w2").value = w.m2_depthpro ?? 0.10;
-  $("rng-w3").value = w.m3_semantic ?? 0.35;
-  $("rng-w4").value = w.m4_domain_bridge ?? 0.20;
-  syncFusionSliders(false);
   const modSet = new Set(ac.modifiers || []);
   document.querySelectorAll(".chk-mod").forEach((el) => {
     el.checked = modSet.has(el.dataset.mod);
@@ -411,16 +422,15 @@ async function runComposableDepth(rebuildLayers = false, presetKey = "custom") {
   const statusEl = $("compose-status");
   const btnApply = $("btn-compose-apply");
   const btnBake = $("btn-compose-bake");
-  const weights = readBaseWeights();
   const modifiers = readEnabledModifiers();
 
-  badge.textContent = rebuildLayers ? "烘焙5层中..." : "叠加计算中...";
+  badge.textContent = rebuildLayers ? "分层烘焙中..." : "重算中...";
   badge.classList.add("busy");
   btnApply.disabled = true;
   btnBake.disabled = true;
   statusEl.textContent = rebuildLayers
-    ? `正在用 ${modifiers.length} 个叠加函数重算深度并 LaMa 烘焙 5 层立体模型...`
-    : `正在实时叠加 ${modifiers.length} 个函数（${modifiers.join(" → ") || "原始基底"}）...`;
+    ? `正在用 ${modifiers.length} 个函数重新自适应分层 + SD1.5窄带生成 + 逐层估深...`
+    : `正在实时重算（${modifiers.join(" → ") || "原始 DAV2"}）...`;
 
   try {
     const res = await fetch(`/api/scenes/${currentManifest.id}/compose-depth`, {
@@ -428,7 +438,7 @@ async function runComposableDepth(rebuildLayers = false, presetKey = "custom") {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         preset: presetKey,
-        weights,
+        weights: { m1_vit: 1.0 },
         modifiers,
         scribbles: scribblePoints,
         rebuildLayers,
@@ -437,14 +447,14 @@ async function runComposableDepth(rebuildLayers = false, presetKey = "custom") {
     if (!res.ok) throw new Error(await res.text());
     const data = await res.json();
     await engine.reloadBakedDepthTextures(rebuildLayers);
-    setDepthSourceUI(0); // Show newly composed depth immediately!
+    setDepthSourceUI(0);
     badge.textContent = `${modifiers.length} 函数 · ${Math.round(data.elapsedMs)}ms`;
     statusEl.textContent = rebuildLayers
-      ? `✅ 5层立体模型已用当前组合重新烘焙 (${(data.elapsedMs / 1000).toFixed(1)}s，更新 ${data.zoneCount} 分区)！`
-      : `✅ 实时叠加完成 (${Math.round(data.elapsedMs)}ms)！开启下方「左右卷帘对照」可与任意单法同屏对比`;
+      ? `✅ 自适应分层与逐层深度已重新烘焙 (${(data.elapsedMs / 1000).toFixed(1)}s)！`
+      : `✅ 实时重算完成 (${Math.round(data.elapsedMs)}ms)！开启下方卷帘可直观对比`;
   } catch (err) {
     badge.textContent = "失败";
-    statusEl.textContent = `叠加计算失败: ${err.message}`;
+    statusEl.textContent = `重算失败: ${err.message}`;
   } finally {
     badge.classList.remove("busy");
     btnApply.disabled = false;
@@ -452,7 +462,6 @@ async function runComposableDepth(rebuildLayers = false, presetKey = "custom") {
   }
 }
 
-["rng-w1", "rng-w2", "rng-w3", "rng-w4"].forEach((id) => $(id).addEventListener("input", () => syncFusionSliders(true)));
 $("sel-compose-preset").addEventListener("change", (e) => applyPresetToControls(e.target.value, true));
 $("btn-compose-apply").addEventListener("click", () => runComposableDepth(false, "custom"));
 $("btn-compose-bake").addEventListener("click", () => runComposableDepth(true, "custom"));

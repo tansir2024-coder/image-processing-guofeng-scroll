@@ -37,6 +37,7 @@ def main() -> None:
             subtitle=item["subtitle"],
             style=item["style"],
             config=cfg,
+            adaptive_layers=True,
         )
         print(
             f"Done: {manifest['id']} | Layout={manifest['layout']} | Zones={manifest['metrics']['zoneCount']} | "

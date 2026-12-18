@@ -71,19 +71,13 @@ class ScribbleRefineRequest(BaseModel):
 
 class ComposeDepthRequest(BaseModel):
     preset: str = "custom"
-    weights: Dict[str, float] = {
-        "m1_vit": 0.35,
-        "m2_depthpro": 0.10,
-        "m3_semantic": 0.35,
-        "m4_domain_bridge": 0.20,
-    }
+    weights: Dict[str, float] = {"m1_vit": 1.0}
     modifiers: list[str] = [
         "clpd_sky_water",
         "clpd_tree_anchor",
         "clpd_arch_boost",
         "tm_void_prior",
         "tm_contact_order",
-        "sanyuan_guided",
     ]
     scribbles: list[ScribbleItem] = []
     params: Dict[str, float | int | str] = {}
@@ -179,7 +173,7 @@ def _run_upload_job(
     try:
         with _gpu_lock:
             _release_roi_enhancer()
-            cfg = PipelineConfig(num_layers=num_layers, dilation_px=dilation_px)
+            cfg = PipelineConfig(num_layers=num_layers if num_layers > 0 else 5, dilation_px=dilation_px)
             manifest = run_pipeline(
                 image_path=upload_path,
                 scene_id=scene_id,
@@ -188,6 +182,7 @@ def _run_upload_job(
                 style=style,
                 output_root=SCENES_DIR,
                 config=cfg,
+                adaptive_layers=(num_layers <= 0),
                 progress_cb=progress_cb,
             )
             manifest["baseUrl"] = f"/assets/scenes/{scene_id}"
@@ -214,10 +209,10 @@ def _run_upload_job(
 async def upload_painting(
     file: UploadFile = File(...),
     title: str = Form("自定义山水局部"),
-    subtitle: str = Form("实时上传 · 立体化场景"),
+    subtitle: str = Form("实时上传 · 自适应立体场景"),
     style: str = Form("blue-green"),
-    num_layers: int = Form(4),
-    dilation_px: int = Form(64),
+    num_layers: int = Form(0),
+    dilation_px: int = Form(48),
 ) -> JSONResponse:
     raw_bytes = await file.read()
     if not raw_bytes:
@@ -253,7 +248,7 @@ async def upload_painting(
             title,
             subtitle,
             style,
-            max(2, min(6, num_layers)),
+            0 if num_layers <= 0 else max(3, min(8, num_layers)),
             max(24, min(128, dilation_px)),
         ),
         daemon=True,

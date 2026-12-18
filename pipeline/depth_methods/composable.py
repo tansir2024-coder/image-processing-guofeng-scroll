@@ -51,31 +51,10 @@ from .teammate_modules import (
 BASE_ESTIMATORS_META: List[Dict[str, Any]] = [
     {
         "id": "m1_vit",
-        "name": "ViT 双尺度 (DAV2-Large)",
-        "source": "我方",
-        "description": "Depth-Anything-V2-Large 全局滑窗 + 560px PatchFusion 局部精修",
-        "defaultWeight": 0.35,
-    },
-    {
-        "id": "m2_depthpro",
-        "name": "Apple Depth Pro 1536",
-        "source": "我方",
-        "description": "高频微边界锐化深度估计（适合细小屋宇/树枝轮廓）",
-        "defaultWeight": 0.10,
-    },
-    {
-        "id": "m3_semantic",
-        "name": "SAM 语义实例分层",
-        "source": "我方",
-        "description": "Segment Anything 对象级深度统一与远景聚落突出",
-        "defaultWeight": 0.35,
-    },
-    {
-        "id": "m4_domain_bridge",
-        "name": "古画→写实域桥接",
-        "source": "学术前沿",
-        "description": "ControlNet-Lineart + SD1.5 转写实摄影再估深 (arXiv:2403.03408)",
-        "defaultWeight": 0.20,
+        "name": "ViT 双尺度主干 (DAV2-Large)",
+        "source": "核心",
+        "description": "Depth-Anything-V2-Large 宏观+局部双尺度 PatchFusion 主干深度",
+        "defaultWeight": 1.0,
     },
 ]
 
@@ -85,28 +64,35 @@ MODIFIER_SPECS: List[Dict[str, Any]] = [
         "id": "clpd_sky_water",
         "name": "CLPD 天水分域",
         "source": "微调模型",
-        "description": "故宫 CLPD 微调 SegFormer-B5 区分天空留白、云雾与水面透视斜坡",
+        "description": "故宫 CLPD 微调 SegFormer-B5 区分天空留白、云雾与水面连续透视斜坡",
         "defaultEnabled": True,
     },
     {
         "id": "clpd_tree_anchor",
         "name": "CLPD 树根锚定",
         "source": "微调模型",
-        "description": "按树干触地根部深度向上锚定树冠，解决前景树木粘连远山问题",
+        "description": "按树干触地根部深度向上锚定树冠，解决前景树木粘连远山",
         "defaultEnabled": True,
     },
     {
         "id": "clpd_arch_boost",
         "name": "CLPD 屋桥舟凸显",
         "source": "微调模型",
-        "description": "对远景房屋/亭台/长桥/扁舟做实例内聚与微深度凸显",
+        "description": "远景房屋/亭台/长桥/扁舟实例内聚与微深度凸显",
         "defaultEnabled": True,
     },
     {
         "id": "tm_void_prior",
         "name": "留白云雾压远 (VoidPrior)",
         "source": "队友融合",
-        "description": "队友 guhua-stereo-viewer 低笔触平坦区留白/云雾置信度门控压远",
+        "description": "队友 guhua-stereo-viewer 平坦区留白/云雾置信度门控压远",
+        "defaultEnabled": True,
+    },
+    {
+        "id": "tm_contact_order",
+        "name": "SLIC 触地点定序",
+        "source": "队友融合",
+        "description": "队友 guhua-stereo-viewer SLIC 区域分割 + 98% 分位触地行单调定序",
         "defaultEnabled": True,
     },
     {
@@ -116,59 +102,38 @@ MODIFIER_SPECS: List[Dict[str, Any]] = [
         "description": "队友 guhua-stereo-viewer 明度/设色门控/DoG笔触密度/三远自适应融合",
         "defaultEnabled": False,
     },
-    {
-        "id": "tm_contact_order",
-        "name": "SLIC 触地点定序",
-        "source": "队友融合",
-        "description": "队友 guhua-stereo-viewer SLIC 墨色区域分割 + 98%分位触地行单调定序",
-        "defaultEnabled": True,
-    },
-    {
-        "id": "sanyuan_guided",
-        "name": "三远拉伸与墨线引导",
-        "source": "我方",
-        "description": "三远纵向先验 + 中远景动态范围拉伸 + 笔触边缘引导滤波",
-        "defaultEnabled": True,
-    },
 ]
 
 
 PRESET_RECIPES: Dict[str, Dict[str, Any]] = {
     "optimal_fusion": {
-        "name": "🌟 融合最优配置（推荐）",
-        "description": "我方 ViT+SAM + 域桥接 + CLPD语义三件套 + 队友留白/触地点定序",
-        "weights": {"m1_vit": 0.35, "m2_depthpro": 0.10, "m3_semantic": 0.35, "m4_domain_bridge": 0.20},
+        "name": "🌟 v5 融合最优配置（推荐）",
+        "description": "DAV2-Large + CLPD 语义三件套 + 队友留白/触地点定序",
+        "weights": {"m1_vit": 1.0},
         "modifiers": [
             "clpd_sky_water",
             "clpd_tree_anchor",
             "clpd_arch_boost",
             "tm_void_prior",
             "tm_contact_order",
-            "sanyuan_guided",
         ],
     },
     "teammate_classic": {
         "name": "🤝 队友经典管线 (guhua-stereo)",
         "description": "DAV2-Large + 队友 InkPrior v2 + VoidPrior + SLIC 触地点定序",
-        "weights": {"m1_vit": 1.0, "m2_depthpro": 0.0, "m3_semantic": 0.0, "m4_domain_bridge": 0.0},
+        "weights": {"m1_vit": 1.0},
         "modifiers": ["tm_void_prior", "tm_ink_prior", "tm_contact_order"],
     },
-    "ours_semantic_v3": {
-        "name": "🏔️ 我方 v3 多模语义流",
-        "description": "ViT + DepthPro + SAM 实例分层 + 三远边缘引导（无微调/无队友模块）",
-        "weights": {"m1_vit": 0.30, "m2_depthpro": 0.15, "m3_semantic": 0.55, "m4_domain_bridge": 0.0},
-        "modifiers": ["sanyuan_guided"],
-    },
-    "academic_clpd_bridge": {
-        "name": "🎓 前沿语义+域桥接流",
-        "description": "ViT + 古画转写实域桥接 + 故宫 CLPD SegFormer-B5 几何先验",
-        "weights": {"m1_vit": 0.45, "m2_depthpro": 0.0, "m3_semantic": 0.15, "m4_domain_bridge": 0.40},
-        "modifiers": ["clpd_sky_water", "clpd_tree_anchor", "clpd_arch_boost", "sanyuan_guided"],
+    "clpd_semantic_only": {
+        "name": "🎓 仅 CLPD 微调语义先验",
+        "description": "DAV2-Large + 故宫 CLPD SegFormer-B5 几何先验（关闭队友先验）",
+        "weights": {"m1_vit": 1.0},
+        "modifiers": ["clpd_sky_water", "clpd_tree_anchor", "clpd_arch_boost"],
     },
     "raw_baseline": {
         "name": "📊 原始 DAV2 基线（消融对照）",
-        "description": "仅原始 Depth-Anything-V2-Large，关闭全部后处理函数",
-        "weights": {"m1_vit": 1.0, "m2_depthpro": 0.0, "m3_semantic": 0.0, "m4_domain_bridge": 0.0},
+        "description": "仅原始 Depth-Anything-V2-Large，关闭全部先验与定序",
+        "weights": {"m1_vit": 1.0},
         "modifiers": [],
     },
 }
@@ -323,8 +288,8 @@ def compose_depth_pipeline(
                 depth,
                 rgb,
                 region_labels=slic_labels,
-                beta=float(p.get("contact_beta", 0.45)),
-                blend_strength=float(p.get("contact_blend", 0.55)),
+                beta=float(p.get("contact_beta", 0.40)),
+                blend_strength=float(p.get("contact_blend", 0.32)),
             )
         elif mod_id == "sanyuan_guided":
             cfg_tmp = PipelineConfig(

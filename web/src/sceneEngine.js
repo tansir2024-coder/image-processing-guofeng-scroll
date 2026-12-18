@@ -86,13 +86,16 @@ export class GuofengSceneEngine {
       interactionMode: "pan", // "pan" | "orbit" | "scribble"
       viewMode: 0, // 0=3D, 1=Original, 2=InkDepth, 3=ColorDepth, 4=SynthHighlight, 5=CLPD_Semantic
       controlGroup: "ours", // "ours" | "traditional" | "baseline"
-      depthSource: 0, // 0=ComposedActive, 1=M1_ViT, 2=M2_DepthPro, 3=M3_SAM, 4=M4_DomainBridge, 5=LiveGPU4Fusion
+      depthSource: 0, // 0=v5PerLayerStitched, 1=DAV2Raw, 2=GlobalCoarse
+      renderStyle: 2, // 0=Continuous, 1=AppleCutout, 2=Hybrid25D (Recommended!)
+      layerGap: 0.18,
+      localRelief: 0.52,
       useComposed3D: false,
-      fusionWeights: { w1: 0.35, w2: 0.10, w3: 0.35, w4: 0.20 },
+      fusionWeights: { w1: 1.0, w2: 0.0, w3: 0.0, w4: 0.0 },
       splitEnabled: false,
       splitX: 0.5,
-      leftConfig: { group: "ours", viewMode: 2, depthSource: 1 },
-      rightConfig: { group: "ours", viewMode: 2, depthSource: 0 },
+      leftConfig: { group: "ours", viewMode: 0, depthSource: 0, renderStyle: 1 },
+      rightConfig: { group: "ours", viewMode: 0, depthSource: 0, renderStyle: 2 },
 
       depthScale: 0.46,
       reliefProgress: 1.0,
@@ -510,17 +513,13 @@ export class GuofengSceneEngine {
 
     try {
       const m1File = z.def.assets.depthM1 || z.def.assets.depth;
-      const m2File = z.def.assets.depthM2 || z.def.assets.depth;
-      const m3File = z.def.assets.depthM3 || z.def.assets.depth;
-      const m4File = z.def.assets.depthM4 || m1File;
+      const globalFile = z.def.assets.depthGlobal || m1File;
       const clpdFile = z.def.assets.clpdSemVis || z.def.assets.original;
       const [
         origTex,
         depthTex,
         depthM1Tex,
-        depthM2Tex,
-        depthM3Tex,
-        depthM4Tex,
+        depthGlobalTex,
         clpdSemTex,
         normalTex,
         waterTex,
@@ -530,9 +529,7 @@ export class GuofengSceneEngine {
         this._loadTexture(u(z.def.assets.original), true),
         this._loadTexture(u(z.def.assets.depth), false),
         this._loadTexture(u(m1File), false),
-        this._loadTexture(u(m2File), false),
-        this._loadTexture(u(m3File), false),
-        this._loadTexture(u(m4File), false),
+        this._loadTexture(u(globalFile), false),
         this._loadTexture(u(clpdFile), true),
         this._loadTexture(u(z.def.assets.normal), false),
         this._loadTexture(u(z.def.assets.waterMask), false),
@@ -558,9 +555,7 @@ export class GuofengSceneEngine {
           origTex,
           depthTex,
           depthM1Tex,
-          depthM2Tex,
-          depthM3Tex,
-          depthM4Tex,
+          depthGlobalTex,
           clpdSemTex,
           normalTex,
           waterTex,
@@ -579,9 +574,7 @@ export class GuofengSceneEngine {
         origTex,
         depthTex,
         depthM1Tex,
-        depthM2Tex,
-        depthM3Tex,
-        depthM4Tex,
+        depthGlobalTex,
         clpdSemTex,
         normalTex,
         waterTex,
@@ -594,7 +587,7 @@ export class GuofengSceneEngine {
       const segY = Math.max(96, Math.round((segX * z.height) / Math.max(0.2, z.width)));
       const fadeVec = new THREE.Vector4(z.def.fadeLeft, z.def.fadeRight, z.def.fadeTop, z.def.fadeBottom);
 
-      const makeUniforms = (colorTex, lDepthTex, synthTex, layerIdx, isBaseline) => ({
+      const makeUniforms = (colorTex, lDepthTex, synthTex, layerIdx, layerCenter, isBaseline) => ({
         uColorTex: { value: colorTex },
         uSrTex: { value: origTex },
         uDetailHfTex: { value: this.paperGrainTex },
@@ -602,13 +595,14 @@ export class GuofengSceneEngine {
         uDepthTex: { value: lDepthTex },
         uComposedDepthTex: { value: depthTex },
         uDepthM1Tex: { value: depthM1Tex },
-        uDepthM2Tex: { value: depthM2Tex },
-        uDepthM3Tex: { value: depthM3Tex },
-        uDepthM4Tex: { value: depthM4Tex },
+        uDepthGlobalTex: { value: depthGlobalTex },
         uClpdSemTex: { value: clpdSemTex },
         uDepthSource: { value: 0 },
         uUseComposed3D: { value: 0.0 },
-        uFusionWeights: { value: new THREE.Vector4(0.35, 0.10, 0.35, 0.20) },
+        uRenderStyle: { value: this.state.renderStyle },
+        uLayerGap: { value: this.state.layerGap },
+        uLocalRelief: { value: this.state.localRelief },
+        uLayerCenter: { value: layerCenter },
         uNormalTex: { value: normalTex },
         uWaterMaskTex: { value: waterTex },
         uSynthMaskTex: { value: synthTex },
@@ -641,7 +635,7 @@ export class GuofengSceneEngine {
       const bMat = new THREE.ShaderMaterial({
         vertexShader: LAYER_VERTEX_SHADER,
         fragmentShader: LAYER_FRAGMENT_SHADER,
-        uniforms: makeUniforms(origTex, depthTex, synthAllTex, 0, true),
+        uniforms: makeUniforms(origTex, depthTex, synthAllTex, 0, 0.5, true),
         transparent: true, // Needed for seamless zone-edge feathering
         depthTest: true,
         depthWrite: true,
@@ -658,7 +652,7 @@ export class GuofengSceneEngine {
         const mat = new THREE.ShaderMaterial({
           vertexShader: LAYER_VERTEX_SHADER,
           fragmentShader: LAYER_FRAGMENT_SHADER,
-          uniforms: makeUniforms(p.oursTex, p.lDepthTex, p.synthTex, idx, false),
+          uniforms: makeUniforms(p.oursTex, p.lDepthTex, p.synthTex, idx, p.l.depthMean ?? (idx / Math.max(this.numLayers - 1, 1)), false),
           transparent: true,
           // Crucial: within a single layer bucket, depthTest+depthWrite ensures valid 3D self-occlusion,
           // while clearing depth buffer between layer buckets eliminates ALL cross-layer halo fringes!
@@ -944,6 +938,18 @@ export class GuofengSceneEngine {
     this.state.inpaintReveal = THREE.MathUtils.clamp(val, 0, 1);
   }
 
+  setRenderStyle(style) {
+    this.state.renderStyle = style;
+  }
+
+  setLayerGap(val) {
+    this.state.layerGap = THREE.MathUtils.clamp(val, 0.0, 0.45);
+  }
+
+  setLocalRelief(val) {
+    this.state.localRelief = THREE.MathUtils.clamp(val, 0.0, 1.0);
+  }
+
   setDepthScale(val) {
     this.state.depthScale = THREE.MathUtils.clamp(val, 0.15, 0.90);
   }
@@ -1141,29 +1147,29 @@ export class GuofengSceneEngine {
     ctx.stroke();
   }
 
-  _updateUniformsForPass(groupName, viewMode, depthSource, splitEnabled, clipSide) {
+  _updateUniformsForPass(groupName, viewMode, depthSource, splitEnabled, clipSide, renderStyleOverride = null) {
     const zoomBoost = THREE.MathUtils.clamp((this.camCurrent.zoom - 1.1) / 1.6, 0.0, 1.0);
-    // When comparing individual depth methods (depthSource > 0) in 2D depth views or single-mesh mode,
-    // use baseline mesh so the entire continuous depth map renders cleanly without layer seams!
+    const activeStyle = renderStyleOverride !== null && renderStyleOverride !== undefined ? renderStyleOverride : this.state.renderStyle;
     const useBaseline =
       groupName === "baseline" ||
       viewMode === 1 ||
       viewMode === 5 ||
       ((viewMode === 2 || viewMode === 3) && depthSource >= 0);
 
-    const fw = this.state.fusionWeights;
     for (const z of this.zones) {
       if (z.status !== "base" && z.status !== "loading-uhd" && z.status !== "uhd") continue;
       const apply = (mesh, isBaseline) => {
         const u = mesh.material.uniforms;
         u.uTime.value = this.elapsed;
         u.uDepthScale.value = this.state.depthScale;
+        u.uRenderStyle.value = activeStyle;
+        u.uLayerGap.value = this.state.layerGap;
+        u.uLocalRelief.value = this.state.localRelief;
         u.uReliefProgress.value = viewMode === 1 || viewMode === 5 ? 0.0 : this.state.reliefProgress;
         u.uExplodeOffset.value = this.state.explode;
         u.uViewMode.value = viewMode;
         u.uDepthSource.value = depthSource;
         u.uUseComposed3D.value = this.state.useComposed3D ? 1.0 : 0.0;
-        u.uFusionWeights.value.set(fw.w1, fw.w2, fw.w3, fw.w4 || 0.0);
         u.uEnableSrBoost.value = this.state.enableSrBoost && groupName === "ours" ? 1.0 : 0.0;
         u.uUhdLoaded.value = z.uhdBlend;
         u.uZoomBoost.value = zoomBoost;
@@ -1187,8 +1193,8 @@ export class GuofengSceneEngine {
     return useBaseline;
   }
 
-  _renderPass(groupName, viewMode, depthSource, splitEnabled, clipSide) {
-    const useBaseline = this._updateUniformsForPass(groupName, viewMode, depthSource, splitEnabled, clipSide);
+  _renderPass(groupName, viewMode, depthSource, splitEnabled, clipSide, renderStyleOverride = null) {
+    const useBaseline = this._updateUniformsForPass(groupName, viewMode, depthSource, splitEnabled, clipSide, renderStyleOverride);
     const showAtmosphere = viewMode === 0 && !useBaseline;
 
     // 1. Lightweight overview backdrop ONLY while a visible zone is still loading
@@ -1240,13 +1246,15 @@ export class GuofengSceneEngine {
   _renderAllPasses() {
     this.renderer.clear();
     if (!this.state.splitEnabled) {
-      this._renderPass(this.state.controlGroup, this.state.viewMode, this.state.depthSource, false, 0.0);
+      this._renderPass(this.state.controlGroup, this.state.viewMode, this.state.depthSource, false, 0.0, this.state.renderStyle);
     } else {
       const ld = this.state.leftConfig.depthSource ?? this.state.depthSource;
       const rd = this.state.rightConfig.depthSource ?? this.state.depthSource;
-      this._renderPass(this.state.leftConfig.group, this.state.leftConfig.viewMode, ld, true, -1.0);
+      const ls = this.state.leftConfig.renderStyle ?? this.state.renderStyle;
+      const rs = this.state.rightConfig.renderStyle ?? this.state.renderStyle;
+      this._renderPass(this.state.leftConfig.group, this.state.leftConfig.viewMode, ld, true, -1.0, ls);
       this.renderer.clearDepth();
-      this._renderPass(this.state.rightConfig.group, this.state.rightConfig.viewMode, rd, true, 1.0);
+      this._renderPass(this.state.rightConfig.group, this.state.rightConfig.viewMode, rd, true, 1.0, rs);
     }
   }
 

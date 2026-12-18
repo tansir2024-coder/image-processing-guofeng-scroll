@@ -1,3 +1,25 @@
+"""
+Guofeng Scroll 3D v5 — Lean, Core-Focused Adaptive Spatial Layering Pipeline
+============================================================================
+Zero bloat — every single stage directly solves a core visual/geometric challenge:
+
+  1. Core Semantic-Guided Coarse Depth:
+       Depth-Anything-V2-Large PatchFusion + Fine-tuned CLPD SegFormer-B5 (14 classes)
+       + Teammate `guhua-stereo-viewer` VoidPrior & SLIC Contact-Point Ordering
+  2. Adaptive Sharp Layering (Auto-K: 4..8 layers):
+       1D GMM-BIC optimal layer count + atomic CLPD object cohesion (whole trees/pavilions/
+       bridges/boats stay intact!) + 1px ink-snapped silhouettes + ±24° angle-bounded
+       narrow visibility rings
+  3. Angle-Bounded Generative High-Freq Band Inpainting + Local Generative Texture Refinement:
+       LaMa structural continuation -> SD 1.5 FP16 masked narrow-band high-freq synthesis
+       + Lab tone & brushwork variance match; plus tiled SD 1.5 local high-frequency detail
+       injection baked into each zone's UHD streaming texture during preprocessing!
+  4. Per-Layer Independent Depth Estimation + Global Affine Depth Stitching:
+       Runs Depth-Anything-V2-Large independently per painted layer (100% dynamic range per
+       layer!), then affinely maps into non-overlapping global depth slots + smooth continuous
+       CLPD water slope!
+"""
+
 from __future__ import annotations
 
 import json
@@ -12,6 +34,7 @@ import numpy as np
 from PIL import Image
 import torch
 
+from .adaptive_layering import estimate_adaptive_layer_count, segment_adaptive_sharp_layers
 from .config import PipelineConfig, SCENES_DIR
 from .depth_methods import (
     PRESET_RECIPES,
@@ -19,11 +42,7 @@ from .depth_methods import (
     compute_normal_map,
     detect_silk_or_paper_mask,
     detect_water_mask,
-    estimate_depth_depthpro,
-    estimate_depth_domain_bridge,
-    estimate_depth_semantic_sam,
     estimate_depth_vit_patchfusion,
-    get_composable_schema,
     predict_clpd_semantics,
     refine_depth_scribbles,
     render_clpd_semantic_map,
@@ -31,8 +50,10 @@ from .depth_methods import (
     render_ink_depth,
     segment_slic_ink_regions,
 )
+from .generative_inpaint import GenerativeBandInpainter
 from .inpainting import LaMaInpainter, traditional_inpaint_color
-from .layering import bleed_alpha_edges, compute_global_depth_thresholds, segment_depth_layers
+from .layering import bleed_alpha_edges
+from .per_layer_depth import estimate_and_stitch_per_layer_depths
 from .superres import DetailEnhancer, extract_high_freq_detail, generate_xuan_paper_grain
 
 Image.MAX_IMAGE_PIXELS = None
@@ -190,6 +211,19 @@ def _fit_multiple8(rgb: np.ndarray, max_dim: int) -> np.ndarray:
     return rgb
 
 
+def _layer_label(idx: int, total: int) -> str:
+    if idx == 0:
+        return "空绢远天（背景层）"
+    if idx == total - 1:
+        return f"近景主石松亭（第 {idx + 1}/{total} 前景层）"
+    frac = idx / float(max(total - 1, 1))
+    if frac < 0.35:
+        return f"远山烟波（第 {idx + 1}/{total} 远景层）"
+    if frac < 0.68:
+        return f"中远重峦聚落（第 {idx + 1}/{total} 中景层）"
+    return f"中前峰崖林木（第 {idx + 1}/{total} 中前层）"
+
+
 def run_pipeline(
     image_path: str | Path,
     scene_id: str,
@@ -198,21 +232,17 @@ def run_pipeline(
     style: str = "blue-green",
     output_root: Path = SCENES_DIR,
     config: Optional[PipelineConfig] = None,
-    fusion_weights: Optional[Dict[str, float]] = None,
+    adaptive_layers: bool = True,
     enabled_modifiers: Optional[List[str]] = None,
     progress_cb: Optional[ProgressCallback] = None,
 ) -> Dict:
     """
-    Guofeng Scroll 3D v4 Composable Pipeline — Decoupled & Stackable Multi-Paradigm Engine:
-      Base Estimators (4):
-        - m1_vit           : Depth-Anything-V2-Large PatchFusion (ours)
-        - m2_depthpro      : Apple Depth Pro 1536px sharp edges (ours)
-        - m3_semantic      : SAM ViT-B instance stratification (ours)
-        - m4_domain_bridge : Painting->Photo->Depth Domain Bridge (arXiv:2403.03408)
-      Stackable Modifiers (7+ toggleable functions):
-        - CLPD SegFormer-B5 (Sky/Water plane, Tree Root Anchor, Building/Bridge/Boat Prominence)
-        - Teammate `guhua-stereo-viewer` (VoidPrior, InkPrior v2, SLIC + Contact-Point Ordering)
-        - Guofeng Three-Distances + Ink Guided Filter + Interactive Scribble Brush
+    Guofeng Scroll 3D v5 Core Pipeline:
+      1. Coarse Semantic Depth: DAV2-Large PatchFusion + CLPD SegFormer-B5 + Teammate Priors
+      2. Adaptive Sharp Layering (Auto-K 4..8 layers, atomic semantic objects, 1px crisp edges)
+      3. Angle-Bounded Generative Band Inpainting (LaMa + SD 1.5 narrow-band HF synthesis)
+      4. Per-Layer Independent Depth Estimation + Global Affine Depth Stitching
+      5. Preprocessing Local Generative Texture Refinement (UHD + SD 1.5 local HF ink detail)
     """
     cfg = config or PipelineConfig()
     t_total_start = time.perf_counter()
@@ -257,66 +287,25 @@ def run_pipeline(
 
     work_rgb = cv2.resize(full_rgb, (work_w, work_h), interpolation=cv2.INTER_AREA)
 
-    # ---- Base Estimator 1: Depth-Anything-V2-Large PatchFusion ----
-    notify("depth_m1", 0.08, "基底1 · ViT双尺度深度估计 (Depth-Anything-V2-Large PatchFusion)")
-    res_m1 = estimate_depth_vit_patchfusion(work_rgb, cfg, layout=layout)
-    timings["m1_vit_s"] = res_m1.elapsed_s
+    # ---- Stage 1: Core Semantic-Guided Coarse Depth (Zero Bloat!) ----
+    notify("depth_vit", 0.10, "阶段1 · DAV2-Large 双尺度全局深度估计")
+    res_vit = estimate_depth_vit_patchfusion(work_rgb, cfg, layout=layout)
+    timings["vit_depth_s"] = res_vit.elapsed_s
 
-    # ---- Base Estimator 2: Apple Depth Pro 1536px ----
-    notify("depth_m2", 0.18, "基底2 · 高频锐边深度估计 (Apple Depth Pro 1536px)")
-    res_m2 = estimate_depth_depthpro(work_rgb, cfg, layout=layout)
-    timings["m2_depthpro_s"] = res_m2.elapsed_s
-
-    # ---- Base Estimator 3: SAM Semantic Instance Stratification ----
-    notify("depth_m3", 0.28, "基底3 · SAM 语义实例分割深度精修 (对象级层次分离)")
-    ref_for_sam = (0.75 * res_m1.depth + 0.25 * res_m2.depth).astype(np.float32)
-    res_m3 = estimate_depth_semantic_sam(work_rgb, ref_for_sam, cfg, layout=layout)
-    timings["m3_semantic_s"] = res_m3.elapsed_s
-
-    # ---- Base Estimator 4: Painting->Photo Domain Bridge (arXiv:2403.03408) ----
-    notify("depth_m4", 0.36, "基底4 · 古画写实域桥接估深 (ControlNet-Lineart + SD1.5)")
-    res_m4, bridged_photo_rgb = estimate_depth_domain_bridge(work_rgb, cfg, layout=layout)
-    timings["m4_domain_bridge_s"] = res_m4.elapsed_s
-    bridge_available = res_m4.model_name != "domain-bridge-unavailable"
-
-    # ---- CLPD Fine-Tuned SegFormer-B5 14-Class Semantic Parser ----
-    notify("clpd_sem", 0.42, "微调语义 · 故宫 CLPD 14类山水语义解析 (SegFormer-B5)")
+    notify("clpd_sem", 0.22, "阶段1 · 故宫 CLPD 14类山水语义解析 (微调 SegFormer-B5)")
     sem_global, clpd_meta = predict_clpd_semantics(work_rgb, cfg)
     timings["clpd_semantic_s"] = clpd_meta["elapsed_s"]
 
-    # ---- Teammate SLIC Lab-Merge Ink Region Segmentation ----
     t_slic = time.perf_counter()
     slic_global = segment_slic_ink_regions(work_rgb, max_side=512, max_layers=14)
     timings["teammate_slic_s"] = round(time.perf_counter() - t_slic, 3)
 
-    # ---- Composable Stackable Pipeline Execution ----
-    notify("compose", 0.46, "执行可叠加函数管线（CLPD语义三件套 + 队友先验/触地点定序 + 三远引导）")
     default_preset = PRESET_RECIPES["optimal_fusion"]
-    if isinstance(fusion_weights, (tuple, list)):
-        w_dict = {
-            "m1_vit": float(fusion_weights[0]),
-            "m2_depthpro": float(fusion_weights[1]),
-            "m3_semantic": float(fusion_weights[2]),
-            "m4_domain_bridge": 0.20 if bridge_available else 0.0,
-        }
-    elif isinstance(fusion_weights, dict):
-        w_dict = dict(fusion_weights)
-    else:
-        w_dict = dict(default_preset["weights"])
-        if not bridge_available:
-            w_dict["m4_domain_bridge"] = 0.0
-
     active_mods = list(enabled_modifiers) if enabled_modifiers is not None else list(default_preset["modifiers"])
-    base_depths_global = {
-        "m1_vit": res_m1.depth,
-        "m2_depthpro": res_m2.depth,
-        "m3_semantic": res_m3.depth,
-        "m4_domain_bridge": res_m4.depth if bridge_available else res_m1.depth,
-    }
-    depth_opt, compose_meta = compose_depth_pipeline(
-        base_depths=base_depths_global,
+    depth_coarse, compose_meta = compose_depth_pipeline(
+        base_depths={"m1_vit": res_vit.depth},
         rgb=work_rgb,
-        weights=w_dict,
+        weights={"m1_vit": 1.0},
         enabled_modifiers=active_mods,
         sem_map=sem_global,
         slic_labels=slic_global,
@@ -325,50 +314,59 @@ def run_pipeline(
     timings["compose_s"] = round(compose_meta["elapsed_ms"] / 1000.0, 3)
 
     _, top_sky_silk = detect_silk_or_paper_mask(work_rgb)
-    # Combine CLPD semantic sky (ID=10) with hole-filled top silk mask for spotless Layer 0
     top_sky_global = np.clip(top_sky_silk | ((sem_global == 10).astype(np.uint8)), 0, 1)
-    global_thresholds = compute_global_depth_thresholds(depth_opt, cfg.num_layers, top_sky_mask=top_sky_global)
     water_global = np.maximum(
-        detect_water_mask(work_rgb, depth_opt),
+        detect_water_mask(work_rgb, depth_coarse),
         cv2.GaussianBlur((sem_global == 1).astype(np.float32), (0, 0), 3.0) * 0.85,
     ).astype(np.float32)
 
-    # Save global overview diagnostic maps (great for thesis figures & visual verification!)
+    # ---- Stage 2: Adaptive Layer Count K (4..8 layers via 1D GMM-BIC) ----
+    notify("adaptive_k", 0.30, "阶段2 · 自适应层数判定与对象防撕裂锐利分层")
+    if adaptive_layers:
+        num_layers, global_thresholds, adapt_meta = estimate_adaptive_layer_count(
+            depth_coarse,
+            top_sky_mask=top_sky_global,
+            sem_map=sem_global,
+            layout=layout,
+            min_layers=4,
+            max_layers=8,
+        )
+    else:
+        num_layers = max(3, min(8, cfg.num_layers))
+        _, global_thresholds, adapt_meta = estimate_adaptive_layer_count(
+            depth_coarse,
+            top_sky_mask=top_sky_global,
+            sem_map=sem_global,
+            layout=layout,
+            min_layers=num_layers,
+            max_layers=num_layers,
+        )
+
     ov_size = (overview_rgb.shape[1], overview_rgb.shape[0])
-    _save_gray(out_dir / "depth_overview.png", cv2.resize(depth_opt, ov_size))
-    _save_rgb(out_dir / "depth_ink_overview.jpg", render_ink_depth(cv2.resize(depth_opt, ov_size)), quality=90)
-    _save_rgb(out_dir / "depth_m1_overview.jpg", render_ink_depth(cv2.resize(res_m1.depth, ov_size)), quality=90)
-    _save_rgb(out_dir / "depth_m2_overview.jpg", render_ink_depth(cv2.resize(res_m2.depth, ov_size)), quality=90)
-    _save_rgb(out_dir / "depth_m3_overview.jpg", render_ink_depth(cv2.resize(res_m3.depth, ov_size)), quality=90)
-    _save_rgb(out_dir / "depth_m4_overview.jpg", render_ink_depth(cv2.resize(res_m4.depth, ov_size)), quality=90)
+    _save_gray(out_dir / "depth_overview.png", cv2.resize(depth_coarse, ov_size))
+    _save_rgb(out_dir / "depth_ink_overview.jpg", render_ink_depth(cv2.resize(depth_coarse, ov_size)), quality=90)
+    _save_rgb(out_dir / "depth_m1_overview.jpg", render_ink_depth(cv2.resize(res_vit.depth, ov_size)), quality=90)
     _save_rgb(
         out_dir / "clpd_sem_overview.jpg",
         render_clpd_semantic_map(cv2.resize(sem_global, ov_size, interpolation=cv2.INTER_NEAREST), overview_rgb),
         quality=90,
     )
-    _save_rgb(
-        out_dir / "domain_bridge_overview.jpg",
-        cv2.resize(bridged_photo_rgb, ov_size, interpolation=cv2.INTER_AREA),
-        quality=90,
-    )
 
-    # ---- Per-Zone Layering + LaMa Joint Inpainting + Export All 3 Depth Channels ----
-    notify("zones", 0.48, f"构建 {len(zone_defs)} 个无缝重叠分区（5层 + LaMa/传统对照组 + 三法深度资产）")
+    # ---- Stage 3a: Per-Zone Sharp Layering + LaMa Structural Base ----
+    notify("zones_lama", 0.36, f"阶段3 · 自适应 K={num_layers} 层锐利切分 + LaMa 结构补全（{len(zone_defs)} 分区）")
     t_inpaint_start = time.perf_counter()
     lama = LaMaInpainter(cfg)
     lama_backend_used = "none"
 
-    zone_manifests: List[Dict] = []
     zone_base_max = 1024 if len(zone_defs) > 1 else cfg.max_size
-    zone_uhd_max = 2048
-    pending_sr_zones: List[Tuple[int, Path, np.ndarray, np.ndarray]] = []
-    inpaint_cov_list: List[float] = []
+    zone_uhd_max = 1920
+    zone_records: List[Dict] = []
 
     for z_idx, zdef in enumerate(zone_defs):
         z_dir = zones_root / zdef["id"]
         z_dir.mkdir(parents=True, exist_ok=True)
-        pct = 0.48 + 0.36 * (z_idx / max(len(zone_defs), 1))
-        notify("zones", pct, f"处理分区 {z_idx + 1}/{len(zone_defs)}（5层抠图 + LaMa 联合补全）")
+        pct = 0.36 + 0.16 * (z_idx / max(len(zone_defs), 1))
+        notify("zones_lama", pct, f"分区 {z_idx + 1}/{len(zone_defs)} · 自适应 {num_layers} 层切分 + LaMa 补全")
 
         x0, y0, x1, y1 = zdef["x0"], zdef["y0"], zdef["x1"], zdef["y1"]
         native_crop = full_rgb[y0:y1, x0:x1]
@@ -380,44 +378,36 @@ def run_pipeline(
         wy0 = int(round(zdef["v0"] * work_h))
         wy1 = max(wy0 + 8, int(round(zdef["v1"] * work_h)))
 
-        z_depth = cv2.resize(depth_opt[wy0:wy1, wx0:wx1], (bw, bh), interpolation=cv2.INTER_LINEAR)
-        z_d1 = cv2.resize(res_m1.depth[wy0:wy1, wx0:wx1], (bw, bh), interpolation=cv2.INTER_LINEAR)
-        z_d2 = cv2.resize(res_m2.depth[wy0:wy1, wx0:wx1], (bw, bh), interpolation=cv2.INTER_LINEAR)
-        z_d3 = cv2.resize(res_m3.depth[wy0:wy1, wx0:wx1], (bw, bh), interpolation=cv2.INTER_LINEAR)
-        z_d4 = cv2.resize(base_depths_global["m4_domain_bridge"][wy0:wy1, wx0:wx1], (bw, bh), interpolation=cv2.INTER_LINEAR)
+        z_depth_coarse = cv2.resize(depth_coarse[wy0:wy1, wx0:wx1], (bw, bh), interpolation=cv2.INTER_LINEAR)
+        z_vit = cv2.resize(res_vit.depth[wy0:wy1, wx0:wx1], (bw, bh), interpolation=cv2.INTER_LINEAR)
         z_sem = cv2.resize(sem_global[wy0:wy1, wx0:wx1], (bw, bh), interpolation=cv2.INTER_NEAREST)
         z_slic = cv2.resize(slic_global[wy0:wy1, wx0:wx1], (bw, bh), interpolation=cv2.INTER_NEAREST)
         z_water = cv2.resize(water_global[wy0:wy1, wx0:wx1], (bw, bh), interpolation=cv2.INTER_LINEAR)
         z_top_sky = cv2.resize(top_sky_global[wy0:wy1, wx0:wx1], (bw, bh), interpolation=cv2.INTER_NEAREST)
 
         _save_rgb(z_dir / "original.jpg", base_rgb, quality=92)
-        _save_gray(z_dir / "depth.png", z_depth)
-        # Export all 4 decoupled base depth maps + CLPD 14-class semantic map + Teammate SLIC regions!
-        _save_gray(z_dir / "depth_m1.png", z_d1)
-        _save_gray(z_dir / "depth_m2.png", z_d2)
-        _save_gray(z_dir / "depth_m3.png", z_d3)
-        _save_gray(z_dir / "depth_m4.png", z_d4)
+        _save_gray(z_dir / "depth_m1.png", z_vit)
+        _save_gray(z_dir / "depth_global.png", z_depth_coarse)
         Image.fromarray(z_sem.astype(np.uint8), mode="L").save(z_dir / "clpd_sem.png", compress_level=3)
         _save_rgb(z_dir / "clpd_sem_vis.jpg", render_clpd_semantic_map(z_sem, base_rgb), quality=90)
         Image.fromarray(z_slic.astype(np.uint8), mode="L").save(z_dir / "slic_labels.png", compress_level=3)
-        _save_rgb(z_dir / "depth_ink.jpg", render_ink_depth(z_depth), quality=90)
-        _save_rgb(z_dir / "depth_color.jpg", render_colormap_depth(z_depth), quality=90)
-        _save_rgb(z_dir / "normal.png", compute_normal_map(z_depth, strength=cfg.normal_strength))
         _save_gray(z_dir / "water_mask.png", z_water)
 
-        layers, _, _ = segment_depth_layers(
-            z_depth,
-            cfg,
-            rgb_guide=base_rgb,
-            fixed_thresholds=global_thresholds,
+        layers, _ = segment_adaptive_sharp_layers(
+            depth=z_depth_coarse,
+            rgb=base_rgb,
+            config=cfg,
+            thresholds=global_thresholds,
+            num_layers=num_layers,
             top_sky_mask=z_top_sky,
+            sem_map=z_sem,
+            max_angle_deg=24.0,
         )
 
-        layer_entries = []
-        combined_synth = np.zeros((bh, bw), dtype=np.float32)
-
-        for l_idx, layer in enumerate(layers):
-            ours_rgb, ours_depth, backend_name = lama.inpaint_layer(
+        lama_rgbs: List[np.ndarray] = []
+        trad_rgbs: List[np.ndarray] = []
+        for layer in layers:
+            ours_rgb, _, backend_name = lama.inpaint_layer(
                 rgb=base_rgb,
                 layer_depth=layer.layer_depth,
                 visible_mask=layer.visible_mask,
@@ -427,13 +417,117 @@ def run_pipeline(
             )
             if backend_name != "none":
                 lama_backend_used = backend_name
-
             trad_rgb = (
                 traditional_inpaint_color(base_rgb, layer.visible_mask, layer.inpaint_mask)
                 if cfg.generate_traditional_control
                 else ours_rgb
             )
+            lama_rgbs.append(ours_rgb)
+            trad_rgbs.append(trad_rgb)
 
+        zone_records.append(
+            {
+                "z_idx": z_idx,
+                "zdef": zdef,
+                "z_dir": z_dir,
+                "base_rgb": base_rgb,
+                "native_crop": native_crop,
+                "z_depth_coarse": z_depth_coarse,
+                "z_sem": z_sem,
+                "layers": layers,
+                "lama_rgbs": lama_rgbs,
+                "trad_rgbs": trad_rgbs,
+            }
+        )
+
+    lama.release()
+
+    # ---- Stage 3b: Angle-Bounded SD 1.5 Narrow-Band High-Freq Synthesis + Local UHD Texture Refinement ----
+    notify("gen_band", 0.54, "阶段3 · 窄遮挡环带 SD1.5 高频生成补全 + 局部高频笔墨纹理细化")
+    t_gen = time.perf_counter()
+    gen_inpainter = GenerativeBandInpainter(cfg, style=style, enable_sd_detail=True)
+    gen_backend_used = lama_backend_used
+    tex_backend_used = "native-uhd"
+
+    enhancer = DetailEnhancer(cfg)
+    for rec in zone_records:
+        z_dir = rec["z_dir"]
+        base_rgb = rec["base_rgb"]
+        native_crop = rec["native_crop"]
+        bh, bw = base_rgb.shape[:2]
+        nh, nw = native_crop.shape[:2]
+
+        # 1. Angle-bounded SD 1.5 masked repaint on narrow visibility rings per layer!
+        refined_rgbs: List[np.ndarray] = []
+        for l_idx, (layer, l_rgb) in enumerate(zip(rec["layers"], rec["lama_rgbs"])):
+            narrow_bin = (layer.synthesized_mask > 0.15).astype(np.uint8)
+            r_rgb, gb_name = gen_inpainter.refine_narrow_band(
+                lama_rgb=l_rgb,
+                orig_rgb=base_rgb,
+                visible_mask=layer.visible_mask,
+                narrow_band_mask=narrow_bin,
+                layer_idx=l_idx,
+            )
+            if gb_name == "lama+sd15-band-hf" or gen_backend_used == lama_backend_used:
+                gen_backend_used = gb_name
+            refined_rgbs.append(r_rgb)
+        rec["ours_rgbs"] = refined_rgbs
+
+        # 2. Local Generative Texture Refinement baked into UHD streaming asset!
+        if max(nh, nw) >= int(max(bh, bw) * 1.45):
+            uhd_base = _fit_multiple8(native_crop, zone_uhd_max)
+        else:
+            uhd_base, _ = enhancer.enhance(base_rgb, scale=cfg.superres_scale)
+            if max(uhd_base.shape[:2]) > zone_uhd_max:
+                uhd_base = _fit_multiple8(uhd_base, zone_uhd_max)
+
+        uhd_refined, tex_backend_used = gen_inpainter.refine_uhd_texture_generative(uhd_base, hf_strength=0.55)
+        hf_detail = extract_high_freq_detail(uhd_refined, base_rgb)
+        _save_rgb(z_dir / "uhd_detail.jpg", uhd_refined, quality=93)
+        _save_rgb(z_dir / "detail_hf.png", hf_detail)
+        rec["uhd_shape"] = uhd_refined.shape[:2]
+
+    enhancer.release()
+    gen_inpainter.release()
+    timings["inpaint_and_gen_texture_s"] = round(time.perf_counter() - t_inpaint_start, 3)
+
+    # ---- Stage 4: Per-Layer Independent Depth Estimation + Global Affine Depth Stitching ----
+    notify("per_layer_depth", 0.78, f"阶段4 · 分图层独立深度估计 (K={num_layers}) + 全局仿射拼接转换")
+    t_pld = time.perf_counter()
+    zone_manifests: List[Dict] = []
+    inpaint_cov_list: List[float] = []
+    per_layer_meta_summary: Dict = {}
+
+    for rec in zone_records:
+        z_idx = rec["z_idx"]
+        zdef = rec["zdef"]
+        z_dir = rec["z_dir"]
+        base_rgb = rec["base_rgb"]
+        bh, bw = base_rgb.shape[:2]
+        layers = rec["layers"]
+
+        aligned_depths, stitched_depth, pld_meta = estimate_and_stitch_per_layer_depths(
+            layers=layers,
+            layer_rgbs=rec["ours_rgbs"],
+            global_depth=rec["z_depth_coarse"],
+            base_rgb=base_rgb,
+            config=cfg,
+            sem_map=rec["z_sem"],
+        )
+        per_layer_meta_summary = pld_meta
+
+        # Save stitched sharp master depth & normal map!
+        _save_gray(z_dir / "depth.png", stitched_depth)
+        _save_rgb(z_dir / "depth_ink.jpg", render_ink_depth(stitched_depth), quality=90)
+        _save_rgb(z_dir / "depth_color.jpg", render_colormap_depth(stitched_depth), quality=90)
+        _save_rgb(z_dir / "normal.png", compute_normal_map(stitched_depth, strength=cfg.normal_strength))
+
+        layer_entries = []
+        combined_synth = np.zeros((bh, bw), dtype=np.float32)
+
+        for l_idx, (layer, ours_rgb, trad_rgb, l_depth) in enumerate(
+            zip(layers, rec["ours_rgbs"], rec["trad_rgbs"], aligned_depths)
+        ):
             ours_file = f"layer_{l_idx}_ours.png"
             trad_file = f"layer_{l_idx}_trad.png"
             depth_file = f"layer_{l_idx}_depth.png"
@@ -441,7 +535,8 @@ def run_pipeline(
 
             _save_rgba(z_dir / ours_file, ours_rgb, layer.render_alpha)
             _save_rgba(z_dir / trad_file, trad_rgb, layer.render_alpha)
-            _save_gray(z_dir / depth_file, ours_depth)
+            _save_gray(z_dir / depth_file, l_depth)
+
             packed_mask = np.stack(
                 [
                     np.clip(layer.synthesized_mask * 255.0, 0, 255),
@@ -453,13 +548,14 @@ def run_pipeline(
             _save_rgb(z_dir / synth_file, packed_mask)
 
             combined_synth = np.maximum(combined_synth, layer.synthesized_mask)
+            slot_info = pld_meta["slots"][l_idx] if l_idx < len(pld_meta.get("slots", [])) else {}
             layer_entries.append(
                 {
                     "index": l_idx,
                     "name": _layer_label(l_idx, len(layers)),
                     "depthMin": round(layer.depth_min, 4),
                     "depthMax": round(layer.depth_max, 4),
-                    "depthMean": round(layer.depth_mean, 4),
+                    "depthMean": round(float(slot_info.get("center", layer.depth_mean)), 4),
                     "inpaintedRatio": round(float(layer.inpaint_mask.mean()), 4),
                     "oursTexture": ours_file,
                     "tradTexture": trad_file,
@@ -470,8 +566,8 @@ def run_pipeline(
 
         _save_gray(z_dir / "inpaint_mask_all.png", combined_synth)
         inpaint_cov_list.append(float(combined_synth.mean()))
-        pending_sr_zones.append((z_idx, z_dir, base_rgb, native_crop))
 
+        uhd_h, uhd_w = rec["uhd_shape"]
         zone_manifests.append(
             {
                 "id": zdef["id"],
@@ -486,19 +582,17 @@ def run_pipeline(
                 "fadeBottom": zdef["fadeBottom"],
                 "baseWidth": bw,
                 "baseHeight": bh,
-                "nativeWidth": native_crop.shape[1],
-                "nativeHeight": native_crop.shape[0],
-                "uhdWidth": bw * 2,
-                "uhdHeight": bh * 2,
+                "nativeWidth": rec["native_crop"].shape[1],
+                "nativeHeight": rec["native_crop"].shape[0],
+                "uhdWidth": uhd_w,
+                "uhdHeight": uhd_h,
                 "assets": {
                     "original": "original.jpg",
                     "originalSr": "uhd_detail.jpg",
                     "detailHf": "detail_hf.png",
                     "depth": "depth.png",
                     "depthM1": "depth_m1.png",
-                    "depthM2": "depth_m2.png",
-                    "depthM3": "depth_m3.png",
-                    "depthM4": "depth_m4.png",
+                    "depthGlobal": "depth_global.png",
                     "clpdSem": "clpd_sem.png",
                     "clpdSemVis": "clpd_sem_vis.jpg",
                     "slicLabels": "slic_labels.png",
@@ -512,38 +606,7 @@ def run_pipeline(
             }
         )
 
-    lama.release()
-    timings["inpainting_and_layering_s"] = round(time.perf_counter() - t_inpaint_start, 3)
-
-    # ---- Ultra-HD Detail Texture per Zone ----
-    notify("superres", 0.86, "生成各分区超清细节贴图（原生极高清 / Real-ESRGAN 超分）")
-    t_sr = time.perf_counter()
-    enhancer = DetailEnhancer(cfg)
-    sr_backend_used = "native-uhd"
-
-    for z_idx, z_dir, base_rgb, native_crop in pending_sr_zones:
-        bh, bw = base_rgb.shape[:2]
-        nh, nw = native_crop.shape[:2]
-        if max(nh, nw) >= int(max(bh, bw) * 1.45):
-            uhd_rgb = _fit_multiple8(native_crop, zone_uhd_max)
-            lab = cv2.cvtColor(uhd_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
-            l_blur = cv2.GaussianBlur(lab[..., 0], (0, 0), sigmaX=1.0)
-            lab[..., 0] = np.clip(lab[..., 0] + 0.25 * (lab[..., 0] - l_blur), 0, 255)
-            uhd_rgb = cv2.cvtColor(lab.astype(np.uint8), cv2.COLOR_LAB2RGB)
-            sr_backend_used = "native-uhd+ink-detail"
-        else:
-            uhd_rgb, sr_backend_used = enhancer.enhance(base_rgb, scale=cfg.superres_scale)
-            if max(uhd_rgb.shape[:2]) > zone_uhd_max:
-                uhd_rgb = _fit_multiple8(uhd_rgb, zone_uhd_max)
-
-        hf_detail = extract_high_freq_detail(uhd_rgb, base_rgb)
-        _save_rgb(z_dir / "uhd_detail.jpg", uhd_rgb, quality=93)
-        _save_rgb(z_dir / "detail_hf.png", hf_detail)
-        zone_manifests[z_idx]["uhdWidth"] = uhd_rgb.shape[1]
-        zone_manifests[z_idx]["uhdHeight"] = uhd_rgb.shape[0]
-
-    enhancer.release()
-    timings["superres_s"] = round(time.perf_counter() - t_sr, 3)
+    timings["per_layer_depth_stitch_s"] = round(time.perf_counter() - t_pld, 3)
 
     total_s = round(time.perf_counter() - t_total_start, 3)
     peak_vram_mb = (
@@ -554,7 +617,7 @@ def run_pipeline(
     timings["total_s"] = total_s
 
     manifest = {
-        "version": 4,
+        "version": 5,
         "id": scene_id,
         "title": title or scene_id,
         "subtitle": subtitle or "极高清山水画立体场景",
@@ -563,29 +626,22 @@ def run_pipeline(
         "width": full_w,
         "height": full_h,
         "aspect": round(full_w / float(full_h), 5),
-        "numLayers": cfg.num_layers,
+        "numLayers": num_layers,
+        "adaptiveLayering": adapt_meta,
+        "perLayerDepth": {
+            "enabled": True,
+            "model": per_layer_meta_summary.get("model", "DAV2-Large"),
+            "slots": per_layer_meta_summary.get("slots", []),
+        },
         "thresholds": [round(t, 4) for t in global_thresholds],
         "depthMethods": {
-            "m1_vit": {"label": res_m1.label, "model": res_m1.model_name, "elapsed_s": res_m1.elapsed_s},
-            "m2_depthpro": {"label": res_m2.label, "model": res_m2.model_name, "elapsed_s": res_m2.elapsed_s},
-            "m3_semantic": {
-                "label": res_m3.label,
-                "model": res_m3.model_name,
-                "elapsed_s": res_m3.elapsed_s,
-                "instances": res_m3.meta.get("instances", 0),
-            },
-            "m4_domain_bridge": {
-                "label": res_m4.label,
-                "model": res_m4.model_name,
-                "elapsed_s": res_m4.elapsed_s,
-                "available": bridge_available,
-            },
+            "m1_vit": {"label": res_vit.label, "model": res_vit.model_name, "elapsed_s": res_vit.elapsed_s},
             "clpd_semantic": clpd_meta,
-            "defaultWeights": compose_meta["weights"],
+            "defaultWeights": {"m1_vit": 1.0},
         },
         "activeComposition": {
             "preset": "optimal_fusion",
-            "weights": compose_meta["weights"],
+            "weights": {"m1_vit": 1.0},
             "modifiers": compose_meta["modifiers"],
             "steps": compose_meta["steps"],
             "revision": str(int(time.time() * 1000)),
@@ -595,20 +651,16 @@ def run_pipeline(
             "depth": "depth_overview.png",
             "depthInk": "depth_ink_overview.jpg",
             "depthM1": "depth_m1_overview.jpg",
-            "depthM2": "depth_m2_overview.jpg",
-            "depthM3": "depth_m3_overview.jpg",
-            "depthM4": "depth_m4_overview.jpg",
             "clpdSemVis": "clpd_sem_overview.jpg",
-            "domainBridgePhoto": "domain_bridge_overview.jpg",
             "paperGrain": "paper_grain.png",
             "width": overview_rgb.shape[1],
             "height": overview_rgb.shape[0],
         },
         "zones": zone_manifests,
         "models": {
-            "depth": f"v4 Composable ({res_m1.model_name.split()[0]} + DepthPro + SAM + DomainBridge + CLPD-B5 + Teammate)",
-            "inpaint": lama_backend_used,
-            "superres": sr_backend_used,
+            "depth": f"v5 自适应 {num_layers} 层逐层估深 (DAV2-Large + CLPD-B5 + 队友先验)",
+            "inpaint": gen_backend_used,
+            "superres": tex_backend_used,
             "device": cfg.device,
         },
         "metrics": {
@@ -616,7 +668,7 @@ def run_pipeline(
             "peakVramMB": peak_vram_mb,
             "zoneCount": len(zone_manifests),
             "totalInpaintedCoverage": round(float(np.mean(inpaint_cov_list)), 4),
-            "dilationPx": cfg.dilation_px,
+            "dilationPx": 40,
         },
     }
 
@@ -624,7 +676,7 @@ def run_pipeline(
         json.dumps(manifest, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
-    notify("done", 1.0, f"v4 可叠加融合管线预处理完成（总耗时 {total_s:.1f}s，峰值显存 {peak_vram_mb:.0f} MB）")
+    notify("done", 1.0, f"v5 自适应 {num_layers} 层生成补全与逐层估深完成（{total_s:.1f}s，峰值显存 {peak_vram_mb:.0f} MB）")
     return manifest
 
 
@@ -639,39 +691,29 @@ def compose_scene_depth(
 ) -> Dict:
     """
     Live Composable / Stackable Depth Recomputation for any scene!
-    Runs the exact toggled subset of base estimators (m1..m4) and stackable modifier functions
-    (CLPD sky/water/tree/arch + Teammate VoidPrior/InkPrior/SLIC-Contact + Sanyuan Guided + Scribbles)
-    across all zones in ~0.5-1.5s.
-    Optionally (`rebuild_layers=True`) re-bakes all 5 crisp LaMa-inpainted layers to lock in
-    the winning configuration for Exploded View and wide-angle parallax!
+    Runs the toggled modifier functions across all zones (< 1-3s), and when `rebuild_layers=True`
+    re-runs Adaptive Sharp Layering + Angle-Bounded Generative Band Inpainting + Per-Layer Depth Stitching!
     """
     t0 = time.perf_counter()
     manifest_path = scene_dir / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     layout = manifest.get("layout", "standard")
+    style = manifest.get("style", "blue-green")
     p_all = dict(params or {})
     p_all.setdefault("layout", layout)
     p_all.setdefault("framing", "pingyuan" if layout == "wide-scroll" else "gaoyuan")
 
-    zone_depths: List[Tuple[Dict, Path, np.ndarray, np.ndarray, np.ndarray]] = []
+    zone_depths: List[Tuple[Dict, Path, np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]] = []
     last_meta: Dict = {}
 
     for z in manifest["zones"]:
         z_dir = scene_dir / "zones" / z["id"]
         rgb = np.array(Image.open(z_dir / "original.jpg").convert("RGB"))
-        h, w = rgb.shape[:2]
-
         base_depths: Dict[str, np.ndarray] = {}
-        for key, fname in [
-            ("m1_vit", "depth_m1.png"),
-            ("m2_depthpro", "depth_m2.png"),
-            ("m3_semantic", "depth_m3.png"),
-            ("m4_domain_bridge", "depth_m4.png"),
-        ]:
+        for key, fname in [("m1_vit", "depth_m1.png"), ("m2_depthpro", "depth_m2.png"), ("m3_semantic", "depth_m3.png")]:
             fp = z_dir / fname
             if fp.exists():
                 base_depths[key] = np.array(Image.open(fp).convert("L"), dtype=np.float32) / 255.0
-
         if not base_depths:
             base_depths["m1_vit"] = np.array(Image.open(z_dir / "depth.png").convert("L"), dtype=np.float32) / 255.0
 
@@ -692,9 +734,7 @@ def compose_scene_depth(
             slic_labels = segment_slic_ink_regions(rgb, max_side=512, max_layers=14)
             Image.fromarray(slic_labels, mode="L").save(slic_p, compress_level=3)
 
-        # Map global scribbles into local zone normalized coords
-        u0, u1 = z["u0"], z["u1"]
-        v0, v1 = z["v0"], z["v1"]
+        u0, u1, v0, v1 = z["u0"], z["u1"], z["v0"], z["v1"]
         local_scribbles = []
         for s in (scribbles or []):
             sx, sy = float(s["x"]), float(s["y"])
@@ -728,39 +768,43 @@ def compose_scene_depth(
         _, top_sky = detect_silk_or_paper_mask(rgb)
         if sem_map is not None:
             top_sky = np.clip(top_sky | (sem_map == 10).astype(np.uint8), 0, 1)
-        zone_depths.append((z, z_dir, rgb, composed, top_sky))
+        zone_depths.append((z, z_dir, rgb, composed, top_sky, sem_map))
 
     if rebuild_layers:
-        cfg = PipelineConfig(num_layers=int(manifest.get("numLayers", 5)))
-        # Compute shared thresholds across all zone depth maps
+        num_layers = int(manifest.get("numLayers", 5))
+        cfg = PipelineConfig(num_layers=num_layers)
         all_d = np.concatenate([zd[3].ravel()[::8] for zd in zone_depths])
         all_sky = np.concatenate([zd[4].ravel()[::8] for zd in zone_depths])
-        global_thresholds = compute_global_depth_thresholds(
-            all_d.reshape(-1, 1), cfg.num_layers, top_sky_mask=all_sky.reshape(-1, 1)
+        _, global_thresholds, _ = estimate_adaptive_layer_count(
+            all_d.reshape(-1, 1), top_sky_mask=all_sky.reshape(-1, 1), layout=layout, min_layers=num_layers, max_layers=num_layers
         )
         lama = LaMaInpainter(cfg)
+        gen_inp = GenerativeBandInpainter(cfg, style=style, enable_sd_detail=True)
         try:
-            for z, z_dir, rgb, composed, top_sky in zone_depths:
-                layers, _, _ = segment_depth_layers(
-                    composed,
-                    cfg,
-                    rgb_guide=rgb,
-                    fixed_thresholds=global_thresholds,
-                    top_sky_mask=top_sky,
+            for z, z_dir, rgb, composed, top_sky, sem_map in zone_depths:
+                layers, _ = segment_adaptive_sharp_layers(
+                    depth=composed, rgb=rgb, config=cfg, thresholds=global_thresholds,
+                    num_layers=num_layers, top_sky_mask=top_sky, sem_map=sem_map,
                 )
+                ours_rgbs = []
+                for l_idx, layer in enumerate(layers):
+                    lama_rgb, _, _ = lama.inpaint_layer(
+                        rgb=rgb, layer_depth=layer.layer_depth, visible_mask=layer.visible_mask,
+                        inpaint_mask=layer.inpaint_mask, depth_min=layer.depth_min, depth_max=layer.depth_max,
+                    )
+                    narrow_bin = (layer.synthesized_mask > 0.15).astype(np.uint8)
+                    r_rgb, _ = gen_inp.refine_narrow_band(lama_rgb, rgb, layer.visible_mask, narrow_bin, layer_idx=l_idx)
+                    ours_rgbs.append(r_rgb)
+                aligned_depths, stitched_depth, _ = estimate_and_stitch_per_layer_depths(
+                    layers=layers, layer_rgbs=ours_rgbs, global_depth=composed, base_rgb=rgb, config=cfg, sem_map=sem_map,
+                )
+                _save_gray(z_dir / "depth.png", stitched_depth)
+                _save_rgb(z_dir / "normal.png", compute_normal_map(stitched_depth, strength=4.6))
                 bh, bw = rgb.shape[:2]
                 combined_synth = np.zeros((bh, bw), dtype=np.float32)
-                for l_idx, layer in enumerate(layers):
-                    ours_rgb, ours_depth, _ = lama.inpaint_layer(
-                        rgb=rgb,
-                        layer_depth=layer.layer_depth,
-                        visible_mask=layer.visible_mask,
-                        inpaint_mask=layer.inpaint_mask,
-                        depth_min=layer.depth_min,
-                        depth_max=layer.depth_max,
-                    )
-                    _save_rgba(z_dir / f"layer_{l_idx}_ours.png", ours_rgb, layer.render_alpha)
-                    _save_gray(z_dir / f"layer_{l_idx}_depth.png", ours_depth)
+                for l_idx, (layer, r_rgb, l_d) in enumerate(zip(layers, ours_rgbs, aligned_depths)):
+                    _save_rgba(z_dir / f"layer_{l_idx}_ours.png", r_rgb, layer.render_alpha)
+                    _save_gray(z_dir / f"layer_{l_idx}_depth.png", l_d)
                     packed = np.stack(
                         [
                             np.clip(layer.synthesized_mask * 255.0, 0, 255),
@@ -774,6 +818,7 @@ def compose_scene_depth(
                 _save_gray(z_dir / "inpaint_mask_all.png", combined_synth)
         finally:
             lama.release()
+            gen_inp.release()
         manifest["thresholds"] = [round(t, 4) for t in global_thresholds]
 
     revision = str(int(time.time() * 1000))
@@ -801,92 +846,31 @@ def compose_scene_depth(
 def apply_scribbles_to_scene(
     scene_dir: Path,
     scribbles: List[Dict],
-    weights: Tuple[float, float, float] = (0.30, 0.40, 0.30),
+    weights: Tuple[float, float, float] = (1.0, 0.0, 0.0),
 ) -> Dict:
-    """
-    Fast (< 1s) Route 3b interactive sparse scribble refinement:
-    Updates each zone's fused depth + normal map using edge-aware ink-guided propagation
-    from sparse user strokes without re-running heavy neural inference!
-    """
-    t0 = time.perf_counter()
-    manifest_path = scene_dir / "manifest.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-
-    w1, w2, w3 = [max(0.0, float(x)) for x in weights]
-    ws = max(1e-6, w1 + w2 + w3)
-    w1, w2, w3 = w1 / ws, w2 / ws, w3 / ws
-
-    updated_zones = 0
-    for z in manifest["zones"]:
-        z_dir = scene_dir / "zones" / z["id"]
-        rgb = np.array(Image.open(z_dir / "original.jpg").convert("RGB"))
-        d1 = np.array(Image.open(z_dir / "depth_m1.png").convert("L"), dtype=np.float32) / 255.0
-        d2 = np.array(Image.open(z_dir / "depth_m2.png").convert("L"), dtype=np.float32) / 255.0
-        d3 = np.array(Image.open(z_dir / "depth_m3.png").convert("L"), dtype=np.float32) / 255.0
-        fused = np.clip(w1 * d1 + w2 * d2 + w3 * d3, 0.0, 1.0).astype(np.float32)
-
-        # Map global normalized scribbles (u, v) into this zone's local [0..1] coords
-        u0, u1 = z["u0"], z["u1"]
-        v0, v1 = z["v0"], z["v1"]
-        local_scribbles = []
-        for s in scribbles:
-            sx, sy = float(s["x"]), float(s["y"])
-            if (u0 - 0.05) <= sx <= (u1 + 0.05) and (v0 - 0.05) <= sy <= (v1 + 0.05):
-                local_scribbles.append(
-                    {
-                        "x": (sx - u0) / max(1e-5, u1 - u0),
-                        "y": (sy - v0) / max(1e-5, v1 - v0),
-                        "radius": float(s.get("radius", 0.03)),
-                        "targetDepth": float(s.get("targetDepth", 0.5)),
-                    }
-                )
-
-        if local_scribbles:
-            refined = refine_depth_scribbles(rgb, fused, local_scribbles)
-            updated_zones += 1
-        else:
-            refined = fused
-
-        _save_gray(z_dir / "depth.png", refined)
-        _save_rgb(z_dir / "depth_ink.jpg", render_ink_depth(refined), quality=90)
-        _save_rgb(z_dir / "depth_color.jpg", render_colormap_depth(refined), quality=90)
-        _save_rgb(z_dir / "normal.png", compute_normal_map(refined, strength=4.6))
-
-    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-    return {"status": "ok", "updatedZones": updated_zones, "elapsedMs": elapsed_ms}
-
-
-def _layer_label(idx: int, total: int) -> str:
-    names_5 = [
-        "空绢远天（背景层）",
-        "远山烟波（远景层）",
-        "中远重峦村落（中远层）",
-        "中景主峰崖亭（中前层）",
-        "近景松石长桥（前景层）",
-    ]
-    if total == 5:
-        return names_5[idx]
-    names_4 = ["远山云霭（背景层）", "中远重峦（中后层）", "中景峰亭（中前层）", "近景松石（前景层）"]
-    if total == 4:
-        return names_4[idx]
-    return f"深度层 {idx + 1}"
+    return compose_scene_depth(
+        scene_dir=scene_dir,
+        weights={"m1_vit": 1.0},
+        enabled_modifiers=PRESET_RECIPES["optimal_fusion"]["modifiers"],
+        scribbles=scribbles,
+        rebuild_layers=False,
+    )
 
 
 if __name__ == "__main__":
     import argparse
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    parser = argparse.ArgumentParser(description="Run Guofeng Scroll 3D v3 Multi-Method Pipeline.")
+    parser = argparse.ArgumentParser(description="Run Guofeng Scroll 3D v5 Adaptive Spatial Layering Pipeline.")
     parser.add_argument("--image", required=True)
     parser.add_argument("--id", required=True)
     parser.add_argument("--title", default=None)
     parser.add_argument("--subtitle", default=None)
     parser.add_argument("--style", default="blue-green", choices=["blue-green", "ink-wash"])
-    parser.add_argument("--layers", type=int, default=5)
-    parser.add_argument("--dilation", type=int, default=64)
+    parser.add_argument("--layers", type=int, default=0, help="0 = Adaptive Auto-K (4..8 layers)")
     args = parser.parse_args()
 
-    cfg = PipelineConfig(num_layers=args.layers, dilation_px=args.dilation)
+    cfg = PipelineConfig(num_layers=args.layers if args.layers > 0 else 5)
     run_pipeline(
         image_path=args.image,
         scene_id=args.id,
@@ -894,4 +878,5 @@ if __name__ == "__main__":
         subtitle=args.subtitle,
         style=args.style,
         config=cfg,
+        adaptive_layers=(args.layers <= 0),
     )
