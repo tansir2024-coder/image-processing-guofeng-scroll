@@ -29,8 +29,10 @@ from .composable import (
     get_composable_schema,
 )
 from .fusion import fuse_depth_methods
+from .method_da3 import estimate_depth_da3
 from .method_depthpro import estimate_depth_depthpro
 from .method_domain_bridge import estimate_depth_domain_bridge
+from .method_marigold import estimate_depth_marigold
 from .method_semantic_sam import estimate_depth_semantic_sam
 from .method_vit import estimate_depth_vit_patchfusion
 from .scribble_refine import refine_depth_scribbles
@@ -49,6 +51,8 @@ __all__ = [
     "MODIFIER_SPECS",
     "PRESET_RECIPES",
     "estimate_depth_vit_patchfusion",
+    "estimate_depth_da3",
+    "estimate_depth_marigold",
     "estimate_depth_depthpro",
     "estimate_depth_semantic_sam",
     "estimate_depth_domain_bridge",

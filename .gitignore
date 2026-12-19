@@ -24,6 +24,10 @@ npm-debug.log*
 # Generated user uploads / preprocessed scene packs / large raw scans / temp
 assets/uploads/
 assets/scenes/
+assets/versions/
+assets/v8cache/
+assets/teammate/
+assets/raw/teammate/
 assets/raw/*_uhd.jpg
 *.tmp
 

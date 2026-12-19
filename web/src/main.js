@@ -4,7 +4,6 @@ import { GuofengSceneEngine } from "./sceneEngine.js";
 const $ = (id) => document.getElementById(id);
 
 const canvas = $("gl-canvas");
-const loupeCanvas = $("loupe-canvas");
 const splitOverlay = $("split-overlay");
 const splitLine = $("split-line");
 const splitLabelLeft = $("split-label-left");
@@ -17,9 +16,8 @@ const minimapViewport = $("minimap-viewport");
 const zonePills = $("zone-pills");
 
 let scenesList = [];
+let currentVersion = "latest";
 let currentManifest = null;
-let loupeNorm = { x: 0.5, y: 0.5 };
-let loupeVisibleState = false;
 let lastZoneSig = "";
 
 const ZONE_STATUS_CN = {
@@ -62,20 +60,6 @@ const engine = new GuofengSceneEngine(canvas, (info) => {
       lastZoneSig = sig;
       renderZoneHud(info.zones);
     }
-  }
-
-  // Circular loupe sync
-  if (info.loupeVisible) {
-    loupeCanvas.classList.remove("hidden");
-    if (info.activeCinematic) {
-      loupeCanvas.style.left = "50%";
-      loupeCanvas.style.top = "50%";
-      engine.renderLoupe(loupeCanvas, 0.5, 0.5);
-    } else {
-      engine.renderLoupe(loupeCanvas, loupeNorm.x, loupeNorm.y);
-    }
-  } else if (!loupeVisibleState) {
-    loupeCanvas.classList.add("hidden");
   }
 });
 
@@ -132,7 +116,7 @@ minimapTrack.addEventListener("pointerup", () => (scrubbingMap = false));
 
 // ---- Helper Labels ----
 const MODE_NAMES = ["3D 立体", "原画平面", "水墨深度", "伪彩深度", "补全高亮", "CLPD 14类语义"];
-const DSRC_NAMES = ["v5 逐层拼接", "原始 DAV2", "全局粗融合"];
+const DSRC_NAMES = ["v7 逐层拼接", "v7 融合原始", "全局粗融合"];
 const RSTYLE_NAMES = ["连续立体图", "苹果式分层", "2.5D 锐利断层"];
 const GROUP_NAMES = {
   ours: "生成补全",
@@ -143,7 +127,7 @@ const GROUP_NAMES = {
 const COMPOSE_PRESETS = {
   optimal_fusion: {
     weights: { m1_vit: 1.0 },
-    modifiers: ["clpd_sky_water", "clpd_tree_anchor", "clpd_arch_boost", "tm_void_prior", "tm_contact_order"],
+    modifiers: ["clpd_sky_water", "clpd_tree_anchor", "clpd_arch_boost"],
   },
   teammate_classic: {
     weights: { m1_vit: 1.0 },
@@ -209,8 +193,31 @@ async function fetchHealth() {
   }
 }
 
-async function loadScenesList(selectId = null) {
-  const res = await fetch("/api/scenes");
+async function loadVersionsList() {
+  const vsel = $("version-select");
+  if (!vsel) return;
+  try {
+    const res = await fetch("/api/versions");
+    const data = await res.json();
+    const list = data.versions || [];
+    vsel.innerHTML = "";
+    list.forEach((v) => {
+      const opt = document.createElement("option");
+      opt.value = v.id;
+      opt.textContent = v.label;
+      if (v.notes) opt.title = v.notes;
+      vsel.appendChild(opt);
+    });
+    vsel.value = currentVersion;
+  } catch {
+    vsel.innerHTML = `<option value="latest">✨ 最新版</option>`;
+  }
+}
+
+async function loadScenesList(selectId = null, versionId = null) {
+  if (versionId) currentVersion = versionId;
+  const q = currentVersion && currentVersion !== "latest" ? `?version=${encodeURIComponent(currentVersion)}` : "";
+  const res = await fetch(`/api/scenes${q}`);
   const data = await res.json();
   scenesList = data.scenes || [];
   // Prefer 千里江山图 first if present
@@ -231,9 +238,10 @@ async function loadScenesList(selectId = null) {
     $("loading-text").textContent = "未找到预处理场景，请先运行 build_samples.py 或点击右上角「上传古画」。";
     return;
   }
-  const target = selectId ? scenesList.find((s) => s.id === selectId) || scenesList[0] : scenesList[0];
+  const preferId = selectId || (currentManifest ? currentManifest.id : null);
+  const target = preferId ? scenesList.find((s) => s.id === preferId) || scenesList[0] : scenesList[0];
   sel.value = target.id;
-  await activateScene(target, true);
+  await activateScene(target, !selectId && currentVersion === "latest");
 }
 
 async function activateScene(manifest, withCurtain = false) {
@@ -283,10 +291,13 @@ $("scene-select").addEventListener("change", (e) => {
   if (sc) activateScene(sc, true);
 });
 
-$("btn-scroll-intro").addEventListener("click", () => {
-  if (currentManifest) playScrollCurtain(currentManifest.title.split("·")[0].trim());
-  engine.playCinematic("scroll_intro");
-});
+const versionSel = $("version-select");
+if (versionSel) {
+  versionSel.addEventListener("change", (e) => {
+    const prevId = currentManifest ? currentManifest.id : null;
+    loadScenesList(prevId, e.target.value);
+  });
+}
 
 $("btn-toggle-panel").addEventListener("click", () => {
   const panel = $("control-panel");
@@ -295,24 +306,17 @@ $("btn-toggle-panel").addEventListener("click", () => {
 });
 
 $("view-mode-btns").addEventListener("click", (e) => {
-  const btn = e.target.closest("button[data-view]");
+  const btn = e.target.closest("button");
   if (!btn) return;
+  if (btn.dataset.action === "reset") {
+    engine.stopCinematic();
+    engine.resetCamera();
+    return;
+  }
+  if (btn.dataset.view === undefined) return;
   document.querySelectorAll("#view-mode-btns button[data-view]").forEach((b) => b.classList.remove("active"));
   btn.classList.add("active");
   engine.setViewMode(parseInt(btn.dataset.view, 10));
-});
-
-$("btn-reset-cam").addEventListener("click", () => {
-  engine.stopCinematic();
-  engine.resetCamera();
-});
-
-$("group-btns").addEventListener("click", (e) => {
-  const btn = e.target.closest("button[data-group]");
-  if (!btn) return;
-  document.querySelectorAll("#group-btns button").forEach((b) => b.classList.remove("active"));
-  btn.classList.add("active");
-  engine.setControlGroup(btn.dataset.group);
 });
 
 function parsePresetVal(val) {
@@ -325,26 +329,36 @@ function parsePresetVal(val) {
   };
 }
 
-// ---- Render Style Switcher (Hybrid 2.5D Sharp vs Apple Spatial Cutout vs Continuous) ----
+// ---- Render Style Switcher (v8 True-Depth LDI vs Apple Cutout vs Legacy 2.5D Slots vs Single Continuous) ----
 function setRenderStyleUI(style) {
   engine.setRenderStyle(style);
   document.querySelectorAll("#render-style-btns button").forEach((b) => {
     b.classList.toggle("active", parseInt(b.dataset.rstyle, 10) === style);
   });
-  if (style === 1) {
-    $("rng-gap").value = 0.24;
-    $("val-gap").textContent = "0.24";
-    engine.setLayerGap(0.24);
+  if (style === 3) {
+    $("rng-gap").value = 0.0;
+    $("val-gap").textContent = "0.00";
+    engine.setLayerGap(0.0);
+    $("rng-depth").value = 0.44;
+    $("val-depth").textContent = "0.44";
+    engine.setDepthScale(0.44);
+  } else if (style === 1) {
+    $("rng-gap").value = 0.20;
+    $("val-gap").textContent = "0.20";
+    engine.setLayerGap(0.20);
     $("rng-local-relief").value = 0.0;
     $("val-local-relief").textContent = "0%";
     engine.setLocalRelief(0.0);
   } else if (style === 2) {
-    $("rng-gap").value = 0.18;
-    $("val-gap").textContent = "0.18";
-    engine.setLayerGap(0.18);
-    $("rng-local-relief").value = 0.52;
-    $("val-local-relief").textContent = "52%";
-    engine.setLocalRelief(0.52);
+    $("rng-gap").value = 0.14;
+    $("val-gap").textContent = "0.14";
+    engine.setLayerGap(0.14);
+    $("rng-local-relief").value = 0.45;
+    $("val-local-relief").textContent = "45%";
+    engine.setLocalRelief(0.45);
+    $("rng-depth").value = 0.36;
+    $("val-depth").textContent = "0.36";
+    engine.setDepthScale(0.36);
   }
 }
 
@@ -398,8 +412,12 @@ function applyPresetToControls(presetKey, autoRun = false) {
 
 function syncComposableUIFromManifest(manifest) {
   const k = manifest?.numLayers || 5;
+  const isV8 = (manifest?.version || 1) >= 8;
   const kBadge = $("layer-k-badge");
-  if (kBadge) kBadge.textContent = `自适应 ${k} 层`;
+  if (kBadge) kBadge.textContent = isV8 ? `LDI ${k} 层` : `v${manifest?.version || 7} · ${k} 层`;
+
+  // Auto-select optimal render paradigm when switching between v8 (True-Depth LDI) and historical v6/v7 snapshots
+  setRenderStyleUI(isV8 ? 3 : 2);
 
   const ac = manifest?.activeComposition;
   if (!ac) {
@@ -440,7 +458,7 @@ async function runComposableDepth(rebuildLayers = false, presetKey = "custom") {
         preset: presetKey,
         weights: { m1_vit: 1.0 },
         modifiers,
-        scribbles: scribblePoints,
+        scribbles: [],
         rebuildLayers,
       }),
     });
@@ -465,101 +483,6 @@ async function runComposableDepth(rebuildLayers = false, presetKey = "custom") {
 $("sel-compose-preset").addEventListener("change", (e) => applyPresetToControls(e.target.value, true));
 $("btn-compose-apply").addEventListener("click", () => runComposableDepth(false, "custom"));
 $("btn-compose-bake").addEventListener("click", () => runComposableDepth(true, "custom"));
-
-// ---- Route 3b: Interactive Sparse Scribble Depth Brush ----
-const scribbleCanvas = $("scribble-canvas");
-const scribbleCtx = scribbleCanvas.getContext("2d");
-let scribbleActive = false;
-let brushDepth = 0.90;
-let scribblePoints = [];
-
-function resizeScribbleCanvas() {
-  scribbleCanvas.width = scribbleCanvas.clientWidth || window.innerWidth;
-  scribbleCanvas.height = scribbleCanvas.clientHeight || window.innerHeight;
-}
-window.addEventListener("resize", resizeScribbleCanvas);
-
-function drawScribbleOverlay(clientX, clientY, targetDepth) {
-  const rect = scribbleCanvas.getBoundingClientRect();
-  const x = clientX - rect.left;
-  const y = clientY - rect.top;
-  const color =
-    targetDepth >= 0.75
-      ? "rgba(235, 92, 74, 0.72)"
-      : targetDepth >= 0.35
-      ? "rgba(238, 198, 104, 0.72)"
-      : "rgba(96, 186, 178, 0.72)";
-  scribbleCtx.fillStyle = color;
-  scribbleCtx.beginPath();
-  scribbleCtx.arc(x, y, 13, 0, Math.PI * 2);
-  scribbleCtx.fill();
-}
-
-$("chk-scribble").addEventListener("change", (e) => {
-  scribbleActive = e.target.checked;
-  $("scribble-tools").classList.toggle("hidden", !scribbleActive);
-  scribbleCanvas.classList.toggle("hidden", !scribbleActive);
-  if (scribbleActive) resizeScribbleCanvas();
-});
-
-$("brush-level-btns").addEventListener("click", (e) => {
-  const btn = e.target.closest("button[data-bdepth]");
-  if (!btn) return;
-  document.querySelectorAll("#brush-level-btns button").forEach((b) => b.classList.remove("active"));
-  btn.classList.add("active");
-  brushDepth = parseFloat(btn.dataset.bdepth);
-});
-
-let paintingBrush = false;
-function recordBrushStroke(e) {
-  const rect = scribbleCanvas.getBoundingClientRect();
-  const sx = (e.clientX - rect.left) / rect.width;
-  const sy = (e.clientY - rect.top) / rect.height;
-  const uv = engine.screenToScrollUv(sx, sy);
-  scribblePoints.push({ x: uv.x, y: uv.y, radius: 0.035, targetDepth: brushDepth });
-  drawScribbleOverlay(e.clientX, e.clientY, brushDepth);
-  $("scribble-status").textContent = `已采集 ${scribblePoints.length} 笔深度引导，点击「应用笔刷传播」生效`;
-}
-
-scribbleCanvas.addEventListener("pointerdown", (e) => {
-  if (!scribbleActive) return;
-  paintingBrush = true;
-  scribbleCanvas.setPointerCapture(e.pointerId);
-  recordBrushStroke(e);
-});
-scribbleCanvas.addEventListener("pointermove", (e) => {
-  if (!paintingBrush) return;
-  recordBrushStroke(e);
-});
-scribbleCanvas.addEventListener("pointerup", () => (paintingBrush = false));
-
-$("btn-clear-scribble").addEventListener("click", () => {
-  scribblePoints = [];
-  scribbleCtx.clearRect(0, 0, scribbleCanvas.width, scribbleCanvas.height);
-  $("scribble-status").textContent = "已清除笔迹";
-});
-
-$("btn-apply-scribble").addEventListener("click", async () => {
-  if (!currentManifest) return;
-  $("scribble-status").textContent = "正在沿墨线边缘扩散重算深度...";
-  try {
-    const fw = engine.state.fusionWeights;
-    const res = await fetch(`/api/scenes/${currentManifest.id}/scribble-refine`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ scribbles: scribblePoints, w1: fw.w1, w2: fw.w2, w3: fw.w3 }),
-    });
-    if (!res.ok) throw new Error(await res.text());
-    const data = await res.json();
-    await engine.reloadBakedDepthTextures();
-    setDepthSourceUI(0); // Show newly baked scribble-refined depth!
-    scribblePoints = [];
-    scribbleCtx.clearRect(0, 0, scribbleCanvas.width, scribbleCanvas.height);
-    $("scribble-status").textContent = `传播完成 (${data.elapsedMs} ms，更新 ${data.updatedZones} 分区)！`;
-  } catch (err) {
-    $("scribble-status").textContent = `传播失败: ${err.message}`;
-  }
-});
 
 $("chk-split").addEventListener("change", (e) => {
   const on = e.target.checked;
@@ -601,34 +524,11 @@ $("rng-depth").addEventListener("input", (e) => {
 
 $("rng-explode").addEventListener("input", (e) => {
   const v = parseFloat(e.target.value);
-  $("val-explode").textContent = `${Math.round((v / 0.6) * 100)}%`;
+  $("val-explode").textContent = `${Math.round((v / 0.55) * 100)}%`;
   engine.setExplode(v);
 });
 
-$("rng-reveal").addEventListener("input", (e) => {
-  const v = parseFloat(e.target.value);
-  $("val-reveal").textContent = `${Math.round(v * 100)}%`;
-  engine.setInpaintReveal(v);
-});
-
-$("btn-demo-growth").addEventListener("click", () => engine.playCinematic("explode_growth"));
 $("chk-sr").addEventListener("change", (e) => engine.setEnableSrBoost(e.target.checked));
-
-$("chk-loupe").addEventListener("change", (e) => {
-  loupeVisibleState = e.target.checked;
-  engine.setLoupeVisible(loupeVisibleState);
-  loupeCanvas.classList.toggle("hidden", !loupeVisibleState);
-});
-
-canvas.addEventListener("pointermove", (e) => {
-  const rect = canvas.getBoundingClientRect();
-  loupeNorm.x = (e.clientX - rect.left) / rect.width;
-  loupeNorm.y = (e.clientY - rect.top) / rect.height;
-  if (loupeVisibleState && !engine.activeCinematic) {
-    loupeCanvas.style.left = `${e.clientX}px`;
-    loupeCanvas.style.top = `${e.clientY}px`;
-  }
-});
 
 // 4060 Local On-Demand ROI Super-Resolution
 $("btn-roi-boost").addEventListener("click", async () => {
@@ -663,44 +563,11 @@ $("btn-roi-boost").addEventListener("click", async () => {
 });
 $("btn-close-roi").addEventListener("click", () => $("roi-modal").classList.add("hidden"));
 
-// Atmosphere & Lighting
+// Subtle Atmosphere
 $("chk-mist").addEventListener("change", (e) => (engine.state.enableMist = e.target.checked));
-$("chk-life").addEventListener("change", (e) => (engine.state.enableLife = e.target.checked));
 $("chk-water").addEventListener("change", (e) => (engine.state.enableWater = e.target.checked));
 $("chk-aerial").addEventListener("change", (e) => (engine.state.enableAerial = e.target.checked));
 $("chk-hover").addEventListener("change", (e) => (engine.state.hoverParallax = e.target.checked));
-$("chk-dof").addEventListener("change", (e) => {
-  engine.state.enableDof = e.target.checked;
-  $("dof-row").classList.toggle("hidden", !e.target.checked);
-});
-$("rng-focus").addEventListener("input", (e) => {
-  const v = parseFloat(e.target.value);
-  $("val-focus").textContent = v.toFixed(2);
-  engine.state.focusDepth = v;
-});
-
-$("btn-academic-mode").addEventListener("click", () => {
-  const turnOnAcademic = engine.state.enableMist || engine.state.enableLife || engine.state.enableWater;
-  const val = !turnOnAcademic;
-  ["chk-mist", "chk-life", "chk-water", "chk-aerial"].forEach((id) => ($(id).checked = val));
-  engine.state.enableMist = val;
-  engine.state.enableLife = val;
-  engine.state.enableWater = val;
-  engine.state.enableAerial = val;
-  engine.setLightingMode(0);
-  document.querySelectorAll("#light-btns button").forEach((b) => b.classList.toggle("active", b.dataset.light === "0"));
-  $("btn-academic-mode").textContent = val ? "学术纯净" : "恢复国风意境";
-});
-
-$("light-btns").addEventListener("click", (e) => {
-  const btn = e.target.closest("button[data-light]");
-  if (!btn) return;
-  document.querySelectorAll("#light-btns button").forEach((b) => b.classList.remove("active"));
-  btn.classList.add("active");
-  engine.setLightingMode(parseInt(btn.dataset.light, 10));
-});
-
-$("btn-contour").addEventListener("click", () => engine.triggerContourScan());
 
 // Cinematics
 $("cine-btns").addEventListener("click", (e) => {
@@ -791,9 +658,282 @@ $("upload-form").addEventListener("submit", async (e) => {
   }
 });
 
+// ---- Teammate Showcase Modal (`tpuyoung123/guhua-stereo-viewer`) ----
+let tmScenes = [];
+let tmCurrent = null;
+let tmActiveView = "sideview";
+let tmMouseNorm = { x: 0, y: 0 };
+let tmAutoAnim = true;
+let tmRafId = null;
+
+function openImageLightbox(url) {
+  if (url) window.open(url, "_blank", "noopener");
+}
+
+function updateTmParallaxTransform(nx, ny) {
+  const stack = $("tm-parallax-stack");
+  const farEl = $("tm-layer-far");
+  const midEl = $("tm-layer-mid");
+  const nearEl = $("tm-layer-near");
+  if (!stack || !farEl || !midEl || !nearEl) return;
+
+  const shiftPx = parseFloat($("tm-rng-shift").value || "30");
+  const explode = parseFloat($("tm-rng-explode").value || "0.22");
+  const zStep = explode * 110;
+  const rotY = nx * (10 + explode * 18);
+  const rotX = -ny * (5 + explode * 6);
+
+  stack.style.transform = `rotateY(${rotY.toFixed(2)}deg) rotateX(${rotX.toFixed(2)}deg)`;
+  farEl.style.transform = `translate3d(${(-nx * shiftPx * 0.15).toFixed(1)}px, ${(-ny * shiftPx * 0.08).toFixed(1)}px, ${(-zStep).toFixed(1)}px)`;
+  midEl.style.transform = `translate3d(${(nx * shiftPx * 0.45).toFixed(1)}px, ${(ny * shiftPx * 0.22).toFixed(1)}px, 0px)`;
+  nearEl.style.transform = `translate3d(${(nx * shiftPx * 1.0).toFixed(1)}px, ${(ny * shiftPx * 0.48).toFixed(1)}px, ${(zStep).toFixed(1)}px)`;
+}
+
+function startTmParallaxLoop() {
+  if (tmRafId) cancelAnimationFrame(tmRafId);
+  const tick = (t) => {
+    const modal = $("teammate-modal");
+    if (modal.classList.contains("hidden") || tmActiveView !== "parallax") {
+      tmRafId = null;
+      return;
+    }
+    if (tmAutoAnim) {
+      const nx = Math.sin(t * 0.0014);
+      const ny = Math.sin(t * 0.0009) * 0.35;
+      updateTmParallaxTransform(nx, ny);
+    } else {
+      updateTmParallaxTransform(tmMouseNorm.x, tmMouseNorm.y);
+    }
+    tmRafId = requestAnimationFrame(tick);
+  };
+  tmRafId = requestAnimationFrame(tick);
+}
+
+function setTmView(viewName) {
+  tmActiveView = viewName;
+  document.querySelectorAll("#tm-view-tabs .chip").forEach((b) => {
+    b.classList.toggle("active", b.dataset.tmview === viewName);
+  });
+  ["sideview", "parallax", "stage", "pipeline"].forEach((k) => {
+    const el = $(`tm-pane-${k}`);
+    if (el) el.classList.toggle("hidden", k !== viewName);
+  });
+  if (viewName === "parallax") {
+    startTmParallaxLoop();
+  } else if (tmRafId) {
+    cancelAnimationFrame(tmRafId);
+    tmRafId = null;
+  }
+}
+
+function renderTeammateScene(item) {
+  tmCurrent = item;
+  const base = item.baseUrl;
+  const f = item.files || {};
+  const url = (rel) => (rel ? `${base}/${rel}?t=${Date.now()}` : "");
+
+  // Highlight active scene pill
+  document.querySelectorAll("#tm-scene-tabs .chip").forEach((b) => {
+    b.classList.toggle("active", b.dataset.tmid === item.id);
+  });
+
+  // Linked main-stage compare button
+  const cmpBtn = $("btn-tm-compare-ours");
+  if (item.linkedSceneId && scenesList.some((s) => s.id === item.linkedSceneId)) {
+    cmpBtn.classList.remove("hidden");
+    cmpBtn.dataset.linked = item.linkedSceneId;
+  } else {
+    cmpBtn.classList.add("hidden");
+  }
+
+  // 1. Sideview poster
+  const imgSide = $("tm-img-sideview");
+  imgSide.src = url(f.sideview);
+  imgSide.onclick = () => openImageLightbox(`${base}/${f.sideview}`);
+
+  // 2. Interactive 3-layer cutout parallax stage
+  const stack = $("tm-parallax-stack");
+  if (item.width && item.height) {
+    stack.style.aspectRatio = `${item.width} / ${item.height}`;
+  }
+  $("tm-layer-far").src = url(f.layerFar);
+  $("tm-layer-mid").src = url(f.layerMid);
+  $("tm-layer-near").src = url(f.layerNear);
+
+  // 3. Stage exhibition & look_left / aligned / look_right
+  const imgStage = $("tm-img-stage");
+  imgStage.src = url(f.stage);
+  imgStage.onclick = () => openImageLightbox(`${base}/${f.stage}`);
+  $("tm-img-look-left").src = url(f.lookLeft);
+  $("tm-img-look-left").onclick = () => openImageLightbox(`${base}/${f.lookLeft}`);
+  $("tm-img-aligned").src = url(f.aligned);
+  $("tm-img-aligned").onclick = () => openImageLightbox(`${base}/${f.aligned}`);
+  $("tm-img-look-right").src = url(f.lookRight);
+  $("tm-img-look-right").onclick = () => openImageLightbox(`${base}/${f.lookRight}`);
+
+  // 4. Pipeline breakdown gallery
+  const grid = $("tm-pipeline-grid");
+  const cards = [
+    { title: "原始古画 (original.jpg)", rel: f.original, tag: "输入" },
+    { title: "DAV2-L 原始深度 (depth_model16)", rel: f.depthModelVis, tag: "模型基线" },
+    { title: "优化+触地定序深度 (depth16)", rel: f.depthVis, tag: "Ink+Void+定序" },
+    { title: "定序深度伪彩 (Inferno)", rel: f.depthInferno, tag: "伪彩" },
+    { title: "OpenGL 法线贴图 (normal.png)", rel: f.normal, tag: "法线" },
+    { title: "SLIC 区域与触地线 (contacts.jpg)", rel: f.contacts, tag: `${item.regionsCount}区域` },
+  ];
+  if (f.objectsOverlay) {
+    cards.push({ title: "SlimSAM 对象掩码叠加", rel: f.objectsOverlay, tag: `SlimSAM (${item.objectsCount}对象)` });
+  }
+  if (f.objectsVis) {
+    cards.push({ title: "SlimSAM 独立分割实例图", rel: f.objectsVis, tag: "类别无关" });
+  }
+  grid.innerHTML = "";
+  cards.forEach((c) => {
+    if (!c.rel) return;
+    const fig = document.createElement("figure");
+    fig.className = "tm-pipe-card";
+    const fullUrl = `${base}/${c.rel}`;
+    fig.innerHTML = `<img src="${url(c.rel)}" alt="${c.title}" /><figcaption><span>${c.title}</span><span class="src-tag tag-tm">${c.tag}</span></figcaption>`;
+    fig.querySelector("img").onclick = () => openImageLightbox(fullUrl);
+    grid.appendChild(fig);
+  });
+
+  // Footer telemetry
+  const g = item.groups || {};
+  const movesStr = item.objectMoves && item.objectMoves.length
+    ? ` · SlimSAM 约束移动 ${item.objectMoves.length} 块`
+    : item.useSlimSAM
+      ? ` · SlimSAM 识别 ${item.objectsCount} 对象`
+      : "";
+  $("tm-footer").innerHTML =
+    `<span><strong>${item.title}</strong> (${item.width}×${item.height}) · SLIC ${item.regionsCount} 区 → 近[${(g.near || []).join(",")}] / 中[${(g.mid || []).join(",")}] / 远[${(g.far || []).join(",")}] · 远层 Telea 补洞 ${(item.inpaintedFraction * 100).toFixed(1)}%${movesStr}</span>` +
+    `<span>RTX 4060 实测耗时 ${item.elapsedSec}s</span>`;
+}
+
+async function openTeammateModal(preferId = null) {
+  $("teammate-modal").classList.remove("hidden");
+  $("tm-footer").textContent = "正在加载队友部署场景...";
+  try {
+    const res = await fetch("/api/teammate/scenes");
+    const data = await res.json();
+    tmScenes = data.scenes || [];
+    const tabs = $("tm-scene-tabs");
+    tabs.innerHTML = "";
+    if (!tmScenes.length) {
+      $("tm-footer").textContent = "尚未烘焙队友场景，请点击右上角「对当前主画作运行」或运行 scripts/bake_teammate_showcase.py";
+      return;
+    }
+    tmScenes.forEach((sc) => {
+      const btn = document.createElement("button");
+      btn.className = "chip";
+      btn.dataset.tmid = sc.id;
+      btn.textContent = sc.useSlimSAM ? `${sc.title} · SlimSAM` : sc.title;
+      btn.addEventListener("click", () => renderTeammateScene(sc));
+      tabs.appendChild(btn);
+    });
+    const pick =
+      (preferId && tmScenes.find((s) => s.id === preferId)) ||
+      (currentManifest && tmScenes.find((s) => s.linkedSceneId === currentManifest.id)) ||
+      tmScenes[0];
+    renderTeammateScene(pick);
+    setTmView(tmActiveView);
+  } catch (err) {
+    $("tm-footer").textContent = `加载队友部署失败: ${err.message}`;
+  }
+}
+
+$("btn-teammate").addEventListener("click", () => openTeammateModal());
+$("btn-close-teammate").addEventListener("click", () => {
+  $("teammate-modal").classList.add("hidden");
+  if (tmRafId) {
+    cancelAnimationFrame(tmRafId);
+    tmRafId = null;
+  }
+});
+
+document.querySelectorAll("#tm-view-tabs .chip").forEach((btn) => {
+  btn.addEventListener("click", () => setTmView(btn.dataset.tmview));
+});
+
+$("tm-rng-shift").addEventListener("input", (e) => {
+  $("tm-val-shift").textContent = `${e.target.value}px`;
+  if (!tmAutoAnim) updateTmParallaxTransform(tmMouseNorm.x, tmMouseNorm.y);
+});
+$("tm-rng-explode").addEventListener("input", (e) => {
+  $("tm-val-explode").textContent = `${Math.round(parseFloat(e.target.value) * 100)}%`;
+  if (!tmAutoAnim) updateTmParallaxTransform(tmMouseNorm.x, tmMouseNorm.y);
+});
+$("tm-chk-auto").addEventListener("change", (e) => {
+  tmAutoAnim = e.target.checked;
+});
+$("tm-btn-look-left").addEventListener("click", () => {
+  tmAutoAnim = false;
+  $("tm-chk-auto").checked = false;
+  tmMouseNorm = { x: -1.0, y: 0 };
+  updateTmParallaxTransform(-1.0, 0);
+});
+$("tm-btn-look-right").addEventListener("click", () => {
+  tmAutoAnim = false;
+  $("tm-chk-auto").checked = false;
+  tmMouseNorm = { x: 1.0, y: 0 };
+  updateTmParallaxTransform(1.0, 0);
+});
+
+const tmStage = $("tm-parallax-stage");
+tmStage.addEventListener("pointermove", (e) => {
+  const rect = tmStage.getBoundingClientRect();
+  tmMouseNorm.x = Math.max(-1, Math.min(1, ((e.clientX - rect.left) / rect.width - 0.5) * 2));
+  tmMouseNorm.y = Math.max(-1, Math.min(1, ((e.clientY - rect.top) / rect.height - 0.5) * 2));
+  if (tmAutoAnim) {
+    tmAutoAnim = false;
+    $("tm-chk-auto").checked = false;
+  }
+  updateTmParallaxTransform(tmMouseNorm.x, tmMouseNorm.y);
+});
+
+$("btn-tm-compare-ours").addEventListener("click", async () => {
+  const linked = $("btn-tm-compare-ours").dataset.linked;
+  $("teammate-modal").classList.add("hidden");
+  if (linked && (!currentManifest || currentManifest.id !== linked)) {
+    $("scene-select").value = linked;
+    await loadScene(linked);
+  }
+});
+
+$("btn-tm-run-current").addEventListener("click", async () => {
+  if (!currentManifest) return;
+  const btn = $("btn-tm-run-current");
+  btn.disabled = true;
+  const oldText = btn.textContent;
+  btn.textContent = "⏳ 4060 运行队友管线中...";
+  $("tm-footer").textContent = `正在对「${currentManifest.title}」执行队友 DAV2-L + InkPrior + 触地定序 + 立牌侧视渲染...`;
+  try {
+    const res = await fetch(`/api/teammate/run-current/${encodeURIComponent(currentManifest.id)}`, {
+      method: "POST",
+    });
+    if (!res.ok) throw new Error(await res.text());
+    const manifest = await res.json();
+    await openTeammateModal(manifest.id);
+  } catch (err) {
+    $("tm-footer").textContent = `实时运行队友管线失败: ${err.message}`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = oldText;
+  }
+});
+
+window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !$("teammate-modal").classList.contains("hidden")) {
+    $("teammate-modal").classList.add("hidden");
+  }
+});
+
 // Expose engine cleanly for automated visual inspection & debugging
 window.__guofengEngine = engine;
+window.__openTeammateModal = openTeammateModal;
+window.__setTmView = setTmView;
 
 // ---- Bootstrap ----
 fetchHealth();
+loadVersionsList();
 loadScenesList();

@@ -186,11 +186,12 @@ def apply_teammate_void_prior(
     void_strength: float = 0.75,
     r_flat: int = 24,
     clpd_water_mask: Optional[np.ndarray] = None,
+    clpd_solid_mask: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, Dict]:
     """
     Stackable modifier: Suppresses false foreground depth hallucinations in blank silk/sky/mist
-    (VoidPrior). If a CLPD semantic water mask is available, protects water regions from being
-    crushed to sky depth 0.03 so VoidPrior & CLPD Sky/Water compose cleanly!
+    (VoidPrior). Protects CLPD water AND solid painted terrain (mountains/trees/rocks/buildings)
+    so smooth mineral-pigment slopes are NEVER punched into black depth holes!
     """
     d = _percentile_norm(depth, 0.5, 99.5)
     void, water, meta = compute_void_prior_masks(rgb, r_flat=r_flat)
@@ -198,11 +199,22 @@ def apply_teammate_void_prior(
     # Synergy guard: if CLPD water mask is provided, don't crush water into sky void
     if clpd_water_mask is not None:
         w_prot = np.clip(clpd_water_mask.astype(np.float32), 0.0, 1.0)
-        void = void * (1.0 - 0.85 * w_prot)
+        void = void * (1.0 - 0.90 * w_prot)
+
+    # CRITICAL guard (v7): never punch depth holes inside solid CLPD mountains, rocks, trees, or buildings!
+    if clpd_solid_mask is not None:
+        s_prot = cv2.GaussianBlur(np.clip(clpd_solid_mask.astype(np.float32), 0.0, 1.0), (0, 0), sigmaX=3.0)
+        void = void * (1.0 - 0.95 * s_prot)
+        water = water * (1.0 - 0.95 * s_prot)
+
+    # Never punch holes into the bottom 45% painted mineral slopes with low brightness
+    h, w = d.shape[:2]
+    y_norm = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
+    void = void * np.clip(1.25 - 0.85 * y_norm, 0.20, 1.0)
 
     s = float(np.clip(void_strength, 0.0, 1.0))
     d = d * (1.0 - s * void) + VOID_LEVEL * (s * void)
-    w_blend = 0.45 * water
+    w_blend = 0.35 * water
     d = d * (1.0 - w_blend) + WATER_LEVEL * w_blend
 
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
@@ -342,7 +354,11 @@ def segment_slic_ink_regions(
     Returns uint8 label map (1..N) matching rgb.shape[:2].
     """
     h, w = rgb.shape[:2]
-    scale = min(1.0, max_side / float(max(h, w)))
+    # Preserve vertical detail on ultra-wide scrolls (e.g. 4.7:1 Qianli Jiangshan):
+    # cap by short-side >= 320px (max long-side 1440px) so SLIC never collapses to 109px blocky stairs!
+    aspect = max(h, w) / float(max(1, min(h, w)))
+    eff_max_side = int(min(1440, round(max_side * min(aspect, 2.8)))) if aspect > 1.8 else max_side
+    scale = min(1.0, eff_max_side / float(max(h, w)))
     small_rgb = cv2.resize(rgb, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1.0 else rgb
     small_bgr = cv2.cvtColor(small_rgb, cv2.COLOR_RGB2BGR)
     lab = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
@@ -453,6 +469,7 @@ def apply_teammate_contact_order(
     blend_strength: float = 0.65,
     max_layers: int = 14,
     min_area: float = 0.003,
+    sky_lock_mask: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, Dict]:
     """
     Stackable modifier: Teammate's Contact-Point Depth Ordering (Ma et al. 2011).
@@ -504,4 +521,8 @@ def apply_teammate_contact_order(
 
     mix = float(np.clip(blend_strength, 0.0, 1.0))
     out = _percentile_norm(mix * ordered + (1.0 - mix) * d_in, 0.5, 99.5)
+    if sky_lock_mask is not None and np.any(sky_lock_mask):
+        # Preserve locked sky/top-haze pixels so SLIC contact ordering never lifts sky forward!
+        sl = cv2.GaussianBlur(sky_lock_mask.astype(np.float32), (0, 0), sigmaX=2.0)
+        out = out * (1.0 - sl) + d_in * sl
     return out, {"regions": len(stats), "beta": b, "blend": mix}

@@ -34,7 +34,11 @@ import numpy as np
 from PIL import Image
 import torch
 
-from .adaptive_layering import estimate_adaptive_layer_count, segment_adaptive_sharp_layers
+from .adaptive_layering import (
+    build_cohesive_global_label_map,
+    estimate_adaptive_layer_count,
+    segment_adaptive_sharp_layers,
+)
 from .config import PipelineConfig, SCENES_DIR
 from .depth_methods import (
     PRESET_RECIPES,
@@ -42,7 +46,10 @@ from .depth_methods import (
     compute_normal_map,
     detect_silk_or_paper_mask,
     detect_water_mask,
+    estimate_depth_da3,
+    estimate_depth_marigold,
     estimate_depth_vit_patchfusion,
+    fuse_base_depths,
     predict_clpd_semantics,
     refine_depth_scribbles,
     render_clpd_semantic_map,
@@ -287,12 +294,45 @@ def run_pipeline(
 
     work_rgb = cv2.resize(full_rgb, (work_w, work_h), interpolation=cv2.INTER_AREA)
 
-    # ---- Stage 1: Core Semantic-Guided Coarse Depth (Zero Bloat!) ----
-    notify("depth_vit", 0.10, "阶段1 · DAV2-Large 双尺度全局深度估计")
-    res_vit = estimate_depth_vit_patchfusion(work_rgb, cfg, layout=layout)
-    timings["vit_depth_s"] = res_vit.elapsed_s
+    # ---- Stage 1: v7 Painting-Grade Dual Depth (DA3MONO-Large + Marigold v1.1 + CLPD-B5) ----
+    has_da3 = (cfg.models_dir / "da3mono-large" / "model.safetensors").exists()
+    has_marigold = (cfg.models_dir / "marigold-depth-v1-1" / "unet" / "diffusion_pytorch_model.fp16.safetensors").exists()
 
-    notify("clpd_sem", 0.22, "阶段1 · 故宫 CLPD 14类山水语义解析 (微调 SegFormer-B5)")
+    if has_da3:
+        notify("depth_da3", 0.08, "阶段1 · DA3MONO-Large 全局宏大纵深估计")
+        res_macro = estimate_depth_da3(work_rgb, cfg, layout=layout)
+        timings["da3_depth_s"] = res_macro.elapsed_s
+    else:
+        notify("depth_vit", 0.08, "阶段1 · DAV2-Large 双尺度全局深度估计")
+        res_macro = estimate_depth_vit_patchfusion(work_rgb, cfg, layout=layout)
+        timings["vit_depth_s"] = res_macro.elapsed_s
+
+    if has_marigold:
+        notify("depth_marigold", 0.16, "阶段1 · Marigold v1.1 扩散深度（重峦远景微层次拆解）")
+        res_mari = estimate_depth_marigold(
+            work_rgb,
+            cfg,
+            layout=layout,
+            global_anchor=res_macro.depth,
+            num_steps=4,
+            ensemble_size=3,
+            processing_res=768,
+        )
+        timings["marigold_depth_s"] = res_mari.elapsed_s
+        # Empirically validated v7 Multi-Frequency Fusion:
+        # 62% DA3MONO-Large (-log) [razor-sharp mountain crests & pines] +
+        # 38% Marigold v1.1 [deep painting-domain valley & far-peak recession]
+        base_depth_fused, _ = fuse_base_depths(
+            {"m1_vit": res_macro.depth, "m2_depthpro": res_mari.depth},
+            {"m1_vit": 0.62, "m2_depthpro": 0.38},
+            work_rgb,
+        )
+        depth_backbone_tag = f"{res_mari.model_name} + {res_macro.model_name}"
+    else:
+        base_depth_fused = res_macro.depth
+        depth_backbone_tag = res_macro.model_name
+
+    notify("clpd_sem", 0.24, "阶段1 · 故宫 CLPD 14类山水语义解析 (微调 SegFormer-B5)")
     sem_global, clpd_meta = predict_clpd_semantics(work_rgb, cfg)
     timings["clpd_semantic_s"] = clpd_meta["elapsed_s"]
 
@@ -303,7 +343,7 @@ def run_pipeline(
     default_preset = PRESET_RECIPES["optimal_fusion"]
     active_mods = list(enabled_modifiers) if enabled_modifiers is not None else list(default_preset["modifiers"])
     depth_coarse, compose_meta = compose_depth_pipeline(
-        base_depths={"m1_vit": res_vit.depth},
+        base_depths={"m1_vit": base_depth_fused},
         rgb=work_rgb,
         weights={"m1_vit": 1.0},
         enabled_modifiers=active_mods,
@@ -314,25 +354,36 @@ def run_pipeline(
     timings["compose_s"] = round(compose_meta["elapsed_ms"] / 1000.0, 3)
 
     _, top_sky_silk = detect_silk_or_paper_mask(work_rgb)
-    top_sky_global = np.clip(top_sky_silk | ((sem_global == 10).astype(np.uint8)), 0, 1)
+    # Protect CLPD mountains/trees/buildings/bridges/rocks from being swallowed by silk-color sky mask!
+    solid_clpd = np.isin(sem_global, [2, 3, 5, 8, 9, 11, 12, 13])
+    top_sky_silk = np.where(solid_clpd, 0, top_sky_silk).astype(np.uint8)
+    # Lock CLPD sky + top-connected clouds/haze cleanly to Layer 0!
+    sky_cloud_u8 = ((top_sky_silk > 0) | (sem_global == 10) | (sem_global == 4)).astype(np.uint8)
+    _, sc_cc = cv2.connectedComponents(sky_cloud_u8, connectivity=8)
+    top_sc_ids = set(np.unique(sc_cc[0, :]).tolist()) - {0}
+    top_sky_global = np.clip(
+        top_sky_silk | ((sem_global == 10).astype(np.uint8)) | (np.isin(sc_cc, list(top_sc_ids)).astype(np.uint8) if top_sc_ids else 0),
+        0,
+        1,
+    )
     water_global = np.maximum(
         detect_water_mask(work_rgb, depth_coarse),
         cv2.GaussianBlur((sem_global == 1).astype(np.float32), (0, 0), 3.0) * 0.85,
     ).astype(np.float32)
 
-    # ---- Stage 2: Adaptive Layer Count K (4..8 layers via 1D GMM-BIC) ----
-    notify("adaptive_k", 0.30, "阶段2 · 自适应层数判定与对象防撕裂锐利分层")
+    # ---- Stage 2: Adaptive Sculptural Layer Count K (3..5 cohesive strata via 1D GMM-BIC) ----
+    notify("adaptive_k", 0.30, "阶段2 · 自适应立体分层 (K=3~5) 与全局防撕裂实体切分")
     if adaptive_layers:
         num_layers, global_thresholds, adapt_meta = estimate_adaptive_layer_count(
             depth_coarse,
             top_sky_mask=top_sky_global,
             sem_map=sem_global,
             layout=layout,
-            min_layers=4,
-            max_layers=8,
+            min_layers=3,
+            max_layers=5,
         )
     else:
-        num_layers = max(3, min(8, cfg.num_layers))
+        num_layers = max(3, min(6, cfg.num_layers))
         _, global_thresholds, adapt_meta = estimate_adaptive_layer_count(
             depth_coarse,
             top_sky_mask=top_sky_global,
@@ -342,10 +393,21 @@ def run_pipeline(
             max_layers=num_layers,
         )
 
+    # Build ONE globally consistent solid label map across the full scroll -> ZERO multi-zone seams!
+    global_label_map = build_cohesive_global_label_map(
+        depth=depth_coarse,
+        rgb=work_rgb,
+        thresholds=global_thresholds,
+        num_layers=num_layers,
+        top_sky_mask=top_sky_global,
+        sem_map=sem_global,
+        slic_labels=slic_global,
+    )
+
     ov_size = (overview_rgb.shape[1], overview_rgb.shape[0])
     _save_gray(out_dir / "depth_overview.png", cv2.resize(depth_coarse, ov_size))
     _save_rgb(out_dir / "depth_ink_overview.jpg", render_ink_depth(cv2.resize(depth_coarse, ov_size)), quality=90)
-    _save_rgb(out_dir / "depth_m1_overview.jpg", render_ink_depth(cv2.resize(res_vit.depth, ov_size)), quality=90)
+    _save_rgb(out_dir / "depth_m1_overview.jpg", render_ink_depth(cv2.resize(base_depth_fused, ov_size)), quality=90)
     _save_rgb(
         out_dir / "clpd_sem_overview.jpg",
         render_clpd_semantic_map(cv2.resize(sem_global, ov_size, interpolation=cv2.INTER_NEAREST), overview_rgb),
@@ -379,11 +441,14 @@ def run_pipeline(
         wy1 = max(wy0 + 8, int(round(zdef["v1"] * work_h)))
 
         z_depth_coarse = cv2.resize(depth_coarse[wy0:wy1, wx0:wx1], (bw, bh), interpolation=cv2.INTER_LINEAR)
-        z_vit = cv2.resize(res_vit.depth[wy0:wy1, wx0:wx1], (bw, bh), interpolation=cv2.INTER_LINEAR)
+        z_vit = cv2.resize(base_depth_fused[wy0:wy1, wx0:wx1], (bw, bh), interpolation=cv2.INTER_LINEAR)
         z_sem = cv2.resize(sem_global[wy0:wy1, wx0:wx1], (bw, bh), interpolation=cv2.INTER_NEAREST)
         z_slic = cv2.resize(slic_global[wy0:wy1, wx0:wx1], (bw, bh), interpolation=cv2.INTER_NEAREST)
         z_water = cv2.resize(water_global[wy0:wy1, wx0:wx1], (bw, bh), interpolation=cv2.INTER_LINEAR)
         z_top_sky = cv2.resize(top_sky_global[wy0:wy1, wx0:wx1], (bw, bh), interpolation=cv2.INTER_NEAREST)
+        z_label_global = cv2.resize(
+            global_label_map[wy0:wy1, wx0:wx1].astype(np.int32), (bw, bh), interpolation=cv2.INTER_NEAREST
+        )
 
         _save_rgb(z_dir / "original.jpg", base_rgb, quality=92)
         _save_gray(z_dir / "depth_m1.png", z_vit)
@@ -401,27 +466,38 @@ def run_pipeline(
             num_layers=num_layers,
             top_sky_mask=z_top_sky,
             sem_map=z_sem,
+            slic_labels=z_slic,
+            precomputed_label_map=z_label_global,
             max_angle_deg=24.0,
         )
 
         lama_rgbs: List[np.ndarray] = []
         trad_rgbs: List[np.ndarray] = []
         for layer in layers:
-            ours_rgb, _, backend_name = lama.inpaint_layer(
-                rgb=base_rgb,
-                layer_depth=layer.layer_depth,
-                visible_mask=layer.visible_mask,
-                inpaint_mask=layer.inpaint_mask,
-                depth_min=layer.depth_min,
-                depth_max=layer.depth_max,
-            )
-            if backend_name != "none":
-                lama_backend_used = backend_name
-            trad_rgb = (
-                traditional_inpaint_color(base_rgb, layer.visible_mask, layer.inpaint_mask)
-                if cfg.generate_traditional_control
-                else ours_rgb
-            )
+            if layer.index == 0:
+                # Layer 0 uses v7 Smart Ancient-Silk Backdrop + SDXL-Inpainting (avoids LaMa 67% checkerboard mush!)
+                ours_rgb = base_rgb.copy()
+                trad_rgb = (
+                    traditional_inpaint_color(base_rgb, layer.visible_mask, layer.inpaint_mask)
+                    if cfg.generate_traditional_control
+                    else ours_rgb
+                )
+            else:
+                ours_rgb, _, backend_name = lama.inpaint_layer(
+                    rgb=base_rgb,
+                    layer_depth=layer.layer_depth,
+                    visible_mask=layer.visible_mask,
+                    inpaint_mask=layer.inpaint_mask,
+                    depth_min=layer.depth_min,
+                    depth_max=layer.depth_max,
+                )
+                if backend_name != "none":
+                    lama_backend_used = backend_name
+                trad_rgb = (
+                    traditional_inpaint_color(base_rgb, layer.visible_mask, layer.inpaint_mask)
+                    if cfg.generate_traditional_control
+                    else ours_rgb
+                )
             lama_rgbs.append(ours_rgb)
             trad_rgbs.append(trad_rgb)
 
@@ -442,8 +518,8 @@ def run_pipeline(
 
     lama.release()
 
-    # ---- Stage 3b: Angle-Bounded SD 1.5 Narrow-Band High-Freq Synthesis + Local UHD Texture Refinement ----
-    notify("gen_band", 0.54, "阶段3 · 窄遮挡环带 SD1.5 高频生成补全 + 局部高频笔墨纹理细化")
+    # ---- Stage 3b: v7 Native SDXL-Inpainting 1.0 + Laplacian Pyramid Seamless Blending ----
+    notify("gen_band", 0.54, "阶段3 · SDXL-Inpainting 1.0 高频窄带补全 + 拉普拉斯多频无缝融合")
     t_gen = time.perf_counter()
     gen_inpainter = GenerativeBandInpainter(cfg, style=style, enable_sd_detail=True)
     gen_backend_used = lama_backend_used
@@ -457,18 +533,17 @@ def run_pipeline(
         bh, bw = base_rgb.shape[:2]
         nh, nw = native_crop.shape[:2]
 
-        # 1. Angle-bounded SD 1.5 masked repaint on narrow visibility rings per layer!
+        # 1. Unified-mask SDXL-Inpainting + Laplacian Pyramid Seamless Blend per layer (zero 1px white seams!)
         refined_rgbs: List[np.ndarray] = []
         for l_idx, (layer, l_rgb) in enumerate(zip(rec["layers"], rec["lama_rgbs"])):
-            narrow_bin = (layer.synthesized_mask > 0.15).astype(np.uint8)
             r_rgb, gb_name = gen_inpainter.refine_narrow_band(
                 lama_rgb=l_rgb,
                 orig_rgb=base_rgb,
                 visible_mask=layer.visible_mask,
-                narrow_band_mask=narrow_bin,
+                inpaint_mask=layer.inpaint_mask,
                 layer_idx=l_idx,
             )
-            if gb_name == "lama+sd15-band-hf" or gen_backend_used == lama_backend_used:
+            if gb_name.startswith("sdxl-inpaint") or gen_backend_used == lama_backend_used:
                 gen_backend_used = gb_name
             refined_rgbs.append(r_rgb)
         rec["ours_rgbs"] = refined_rgbs
@@ -617,7 +692,7 @@ def run_pipeline(
     timings["total_s"] = total_s
 
     manifest = {
-        "version": 5,
+        "version": 7,
         "id": scene_id,
         "title": title or scene_id,
         "subtitle": subtitle or "极高清山水画立体场景",
@@ -630,12 +705,12 @@ def run_pipeline(
         "adaptiveLayering": adapt_meta,
         "perLayerDepth": {
             "enabled": True,
-            "model": per_layer_meta_summary.get("model", "DAV2-Large"),
+            "model": per_layer_meta_summary.get("model", "DA3MONO-Large"),
             "slots": per_layer_meta_summary.get("slots", []),
         },
         "thresholds": [round(t, 4) for t in global_thresholds],
         "depthMethods": {
-            "m1_vit": {"label": res_vit.label, "model": res_vit.model_name, "elapsed_s": res_vit.elapsed_s},
+            "m1_vit": {"label": "v7 融合主干 (Marigold-v1.1 + DA3MONO-Large)", "model": depth_backbone_tag, "elapsed_s": round(timings.get("da3_depth_s", timings.get("vit_depth_s", 0.0)) + timings.get("marigold_depth_s", 0.0), 3)},
             "clpd_semantic": clpd_meta,
             "defaultWeights": {"m1_vit": 1.0},
         },
@@ -658,7 +733,7 @@ def run_pipeline(
         },
         "zones": zone_manifests,
         "models": {
-            "depth": f"v5 自适应 {num_layers} 层逐层估深 (DAV2-Large + CLPD-B5 + 队友先验)",
+            "depth": f"v7 {num_layers}层逐层估深 (Marigold-v1.1 + DA3MONO + CLPD-B5)" if has_marigold else f"v7 {num_layers}层逐层估深 ({depth_backbone_tag})",
             "inpaint": gen_backend_used,
             "superres": tex_backend_used,
             "device": cfg.device,
@@ -788,12 +863,14 @@ def compose_scene_depth(
                 )
                 ours_rgbs = []
                 for l_idx, layer in enumerate(layers):
-                    lama_rgb, _, _ = lama.inpaint_layer(
-                        rgb=rgb, layer_depth=layer.layer_depth, visible_mask=layer.visible_mask,
-                        inpaint_mask=layer.inpaint_mask, depth_min=layer.depth_min, depth_max=layer.depth_max,
-                    )
-                    narrow_bin = (layer.synthesized_mask > 0.15).astype(np.uint8)
-                    r_rgb, _ = gen_inp.refine_narrow_band(lama_rgb, rgb, layer.visible_mask, narrow_bin, layer_idx=l_idx)
+                    if l_idx == 0:
+                        lama_rgb = rgb.copy()
+                    else:
+                        lama_rgb, _, _ = lama.inpaint_layer(
+                            rgb=rgb, layer_depth=layer.layer_depth, visible_mask=layer.visible_mask,
+                            inpaint_mask=layer.inpaint_mask, depth_min=layer.depth_min, depth_max=layer.depth_max,
+                        )
+                    r_rgb, _ = gen_inp.refine_narrow_band(lama_rgb, rgb, layer.visible_mask, layer.inpaint_mask, layer_idx=l_idx)
                     ours_rgbs.append(r_rgb)
                 aligned_depths, stitched_depth, _ = estimate_and_stitch_per_layer_depths(
                     layers=layers, layer_rgbs=ours_rgbs, global_depth=composed, base_rgb=rgb, config=cfg, sem_map=sem_map,

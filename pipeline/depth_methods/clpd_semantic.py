@@ -284,20 +284,35 @@ def apply_clpd_sky_water(
     sem = sem_map if sem_map.shape[:2] == (h, w) else cv2.resize(sem_map, (w, h), interpolation=cv2.INTER_NEAREST)
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
 
-    # 1. Sky lock (ID 10)
-    sky_bin = (sem == ID_SKY).astype(np.float32)
-    sky_frac = float(sky_bin.mean())
+    # 1. Sky + Top-Connected Silk Haze Lock (ID 10 + top-connected ID 4)
+    # Locks empty sky silk AND silk mist directly hugging mountain ridges to far plane 0.015,
+    # then rescales non-sky painted terrain cleanly across [0.12, 1.0] so even the farthest
+    # painted mountain ridges separate sharply from the sky backdrop!
+    sky_raw = (sem == ID_SKY).astype(np.uint8)
+    cloud_raw = (sem == ID_CLOUDS).astype(np.uint8)
+    sky_cloud_u8 = np.clip(sky_raw | cloud_raw, 0, 1)
+    _, sc_cc = cv2.connectedComponents(sky_cloud_u8, connectivity=8)
+    top_sc_ids = set(np.unique(sc_cc[0, :]).tolist()) - {0}
+    top_cloud = (cloud_raw > 0) & np.isin(sc_cc, list(top_sc_ids)) if top_sc_ids else np.zeros((h, w), dtype=bool)
+    valley_cloud = (cloud_raw > 0) & (~top_cloud)
+
+    sky_lock_bin = ((sem == ID_SKY) | top_cloud).astype(np.float32)
+    sky_frac = float(sky_lock_bin.mean())
     if sky_frac > 0.003:
-        sky_soft = guided_filter(gray, cv2.GaussianBlur(sky_bin, (0, 0), 2.0), radius=6, eps=2e-3)
+        non_sky = sky_lock_bin < 0.5
+        if non_sky.sum() > 256:
+            p_lo, p_hi = np.percentile(d[non_sky], [1.5, 99.0])
+            d_terrain = np.clip((d - float(p_lo)) / max(float(p_hi - p_lo), 1e-5), 0.0, 1.0)
+            d = 0.12 + 0.88 * d_terrain
+        sky_soft = guided_filter(gray, cv2.GaussianBlur(sky_lock_bin, (0, 0), 1.5), radius=5, eps=1.5e-3)
         sky_soft = np.clip(sky_soft, 0.0, 1.0)
         s = float(np.clip(sky_strength, 0.0, 1.0))
         d = d * (1.0 - s * sky_soft) + 0.015 * (s * sky_soft)
 
-    # 2. Cloud / mist recession (ID 4)
-    cloud_bin = (sem == ID_CLOUDS).astype(np.float32)
-    cloud_frac = float(cloud_bin.mean())
+    # 2. Interior Valley Cloud / Mist recession (non-sky-connected ID 4)
+    cloud_frac = float(valley_cloud.mean())
     if cloud_frac > 0.003:
-        cloud_soft = guided_filter(gray, cv2.GaussianBlur(cloud_bin, (0, 0), 3.0), radius=8, eps=4e-3)
+        cloud_soft = guided_filter(gray, cv2.GaussianBlur(valley_cloud.astype(np.float32), (0, 0), 3.0), radius=8, eps=4e-3)
         cloud_soft = np.clip(cloud_soft, 0.0, 1.0)
         c_s = float(np.clip(cloud_strength, 0.0, 1.0))
         cloud_target = np.minimum(d, 0.24)

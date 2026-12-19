@@ -1,7 +1,5 @@
 import * as THREE from "three";
 import {
-  DOF_FRAGMENT_SHADER,
-  DOF_VERTEX_SHADER,
   LAYER_FRAGMENT_SHADER,
   LAYER_VERTEX_SHADER,
   MIST_FRAGMENT_SHADER,
@@ -37,27 +35,6 @@ export class GuofengSceneEngine {
     this.camera = new THREE.PerspectiveCamera(40, 16 / 9, 0.1, 35);
     this.camera.position.set(0, 0, 3.0);
 
-    // Offscreen render target + DepthTexture for optional Bokeh DOF
-    this.rt = null;
-    this.dofScene = new THREE.Scene();
-    this.dofCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
-    this.dofMat = new THREE.ShaderMaterial({
-      vertexShader: DOF_VERTEX_SHADER,
-      fragmentShader: DOF_FRAGMENT_SHADER,
-      uniforms: {
-        uColorTex: { value: null },
-        uDepthTex: { value: null },
-        uTexelSize: { value: new THREE.Vector2(1 / 1280, 1 / 720) },
-        uFocusDepth: { value: 0.45 },
-        uAperture: { value: 0.0 },
-        uCameraNear: { value: 0.1 },
-        uCameraFar: { value: 35.0 },
-      },
-      depthTest: false,
-      depthWrite: false,
-    });
-    this.dofScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), this.dofMat));
-
     // Separate render buckets for strictly ordered, artifact-free layer-by-layer rendering
     this.overviewScene = new THREE.Scene();
     this.baselineScene = new THREE.Scene();
@@ -86,18 +63,18 @@ export class GuofengSceneEngine {
       interactionMode: "pan", // "pan" | "orbit" | "scribble"
       viewMode: 0, // 0=3D, 1=Original, 2=InkDepth, 3=ColorDepth, 4=SynthHighlight, 5=CLPD_Semantic
       controlGroup: "ours", // "ours" | "traditional" | "baseline"
-      depthSource: 0, // 0=v5PerLayerStitched, 1=DAV2Raw, 2=GlobalCoarse
-      renderStyle: 2, // 0=Continuous, 1=AppleCutout, 2=Hybrid25D (Recommended!)
-      layerGap: 0.18,
-      localRelief: 0.52,
+      depthSource: 0, // 0=Main v8/v7 Depth, 1=Raw Marigold/ViT, 2=Global Coarse
+      renderStyle: 3, // 0=SingleContinuous, 1=AppleCutout, 2=Legacy25DSlots, 3=v8 TrueDepthLDI (Default!)
+      layerGap: 0.0,
+      localRelief: 0.45,
       useComposed3D: false,
       fusionWeights: { w1: 1.0, w2: 0.0, w3: 0.0, w4: 0.0 },
       splitEnabled: false,
       splitX: 0.5,
-      leftConfig: { group: "ours", viewMode: 0, depthSource: 0, renderStyle: 1 },
-      rightConfig: { group: "ours", viewMode: 0, depthSource: 0, renderStyle: 2 },
+      leftConfig: { group: "baseline", viewMode: 0, depthSource: 0, renderStyle: 0 },
+      rightConfig: { group: "ours", viewMode: 0, depthSource: 0, renderStyle: 3 },
 
-      depthScale: 0.46,
+      depthScale: 0.44,
       reliefProgress: 1.0,
       targetRelief: 1.0,
       explode: 0.0,
@@ -105,13 +82,13 @@ export class GuofengSceneEngine {
       inpaintReveal: 1.0,
 
       enableSrBoost: true,
-      enableMist: true,
-      enableLife: true,
+      enableMist: false,
+      enableLife: false,
       enableWater: true,
-      enableAerial: true,
+      enableAerial: false,
       enableDof: false,
       focusDepth: 0.48,
-      dofAperture: 0.50,
+      dofAperture: 0.0,
       lightingMode: 0,
       hoverParallax: true,
 
@@ -261,19 +238,6 @@ export class GuofengSceneEngine {
     this.renderer.setSize(w, h, false);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
-
-    const dpr = this.renderer.getPixelRatio();
-    const rtw = Math.floor(w * dpr);
-    const rth = Math.floor(h * dpr);
-    if (this.rt) this.rt.dispose();
-    this.rt = new THREE.WebGLRenderTarget(rtw, rth, {
-      minFilter: THREE.LinearFilter,
-      magFilter: THREE.LinearFilter,
-      format: THREE.RGBAFormat,
-    });
-    this.rt.depthTexture = new THREE.DepthTexture(rtw, rth);
-    this.rt.depthTexture.type = THREE.UnsignedIntType;
-    this.dofMat.uniforms.uTexelSize.value.set(1 / rtw, 1 / rth);
   }
 
   _clearSceneBucket(sc) {
@@ -583,10 +547,11 @@ export class GuofengSceneEngine {
       layerPack.forEach((p) => z.baseTextures.push(p.oursTex, p.tradTex, p.lDepthTex, p.synthTex));
       z.baseOrigImg = origImg;
 
-      const segX = 160;
-      const segY = Math.max(96, Math.round((segX * z.height) / Math.max(0.2, z.width)));
+      const segX = (this.manifest && this.manifest.version >= 8) ? 280 : 180;
+      const segY = Math.max(120, Math.round((segX * z.height) / Math.max(0.2, z.width)));
       const fadeVec = new THREE.Vector4(z.def.fadeLeft, z.def.fadeRight, z.def.fadeTop, z.def.fadeBottom);
 
+      const scrollHalfVec = new THREE.Vector2(this.planeW * 0.5, this.planeH * 0.5);
       const makeUniforms = (colorTex, lDepthTex, synthTex, layerIdx, layerCenter, isBaseline) => ({
         uColorTex: { value: colorTex },
         uSrTex: { value: origTex },
@@ -603,10 +568,10 @@ export class GuofengSceneEngine {
         uLayerGap: { value: this.state.layerGap },
         uLocalRelief: { value: this.state.localRelief },
         uLayerCenter: { value: layerCenter },
-        uNormalTex: { value: normalTex },
         uWaterMaskTex: { value: waterTex },
         uSynthMaskTex: { value: synthTex },
         uZoneFade: { value: fadeVec },
+        uScrollHalf: { value: scrollHalfVec },
         uTime: { value: 0 },
         uDepthScale: { value: this.state.depthScale },
         uReliefProgress: { value: this.state.reliefProgress },
@@ -619,12 +584,8 @@ export class GuofengSceneEngine {
         uEnableSrBoost: { value: 1.0 },
         uUhdLoaded: { value: 0.0 },
         uZoomBoost: { value: 0.0 },
-        uInpaintReveal: { value: 1.0 },
         uEnableWater: { value: 1.0 },
         uEnableAerial: { value: 1.0 },
-        uLightingMode: { value: 0 },
-        uContourPulse: { value: -0.3 },
-        uInkWipe: { value: 1.0 },
         uEnableSplit: { value: 0.0 },
         uSplitX: { value: 0.5 },
         uClipSide: { value: 0.0 },
@@ -648,20 +609,38 @@ export class GuofengSceneEngine {
 
       // Layered curved surfaces (Ours & Traditional) placed into dedicated layer buckets
       z.layerMeshes = layerPack.map((p, idx) => {
-        const geo = new THREE.PlaneGeometry(z.width, z.height, segX, segY);
+        // For Layer 0 (background), generous outer-rim bleed padding ONLY on outer scroll boundaries
+        // so rotating +/-24 deg even at high depthScale/layerGap NEVER exposes a black edge sliver!
+        const padL = idx === 0 && z.def.fadeLeft < 0.001 ? 0.55 : 0.0;
+        const padR = idx === 0 && z.def.fadeRight < 0.001 ? 0.55 : 0.0;
+        const padT = idx === 0 && z.def.fadeTop < 0.001 ? 0.55 : 0.0;
+        const padB = idx === 0 && z.def.fadeBottom < 0.001 ? 0.55 : 0.0;
+        const gW = z.width + padL + padR;
+        const gH = z.height + padT + padB;
+        const geo = new THREE.PlaneGeometry(gW, gH, segX, segY);
+        if (idx === 0 && (padL + padR + padT + padB) > 0) {
+          // Remap UVs so the inner [z.width x z.height] region stays at exact [0, 1] UV
+          const uvAttr = geo.attributes.uv;
+          const uMin = -padL / z.width;
+          const uSpan = gW / z.width;
+          const vMin = -padB / z.height;
+          const vSpan = gH / z.height;
+          for (let k = 0; k < uvAttr.count; k++) {
+            uvAttr.setXY(k, uMin + uvAttr.getX(k) * uSpan, vMin + uvAttr.getY(k) * vSpan);
+          }
+          uvAttr.needsUpdate = true;
+        }
         const mat = new THREE.ShaderMaterial({
           vertexShader: LAYER_VERTEX_SHADER,
           fragmentShader: LAYER_FRAGMENT_SHADER,
           uniforms: makeUniforms(p.oursTex, p.lDepthTex, p.synthTex, idx, p.l.depthMean ?? (idx / Math.max(this.numLayers - 1, 1)), false),
           transparent: true,
-          // Crucial: within a single layer bucket, depthTest+depthWrite ensures valid 3D self-occlusion,
-          // while clearing depth buffer between layer buckets eliminates ALL cross-layer halo fringes!
           depthTest: true,
           depthWrite: idx === 0,
           side: THREE.DoubleSide,
         });
         const mesh = new THREE.Mesh(geo, mat);
-        mesh.position.set(z.centerX, z.centerY, 0);
+        mesh.position.set(z.centerX + (padR - padL) * 0.5, z.centerY + (padT - padB) * 0.5, 0);
         mesh.userData = { oursTex: p.oursTex, tradTex: p.tradTex, index: idx };
         this.layerScenes[idx].add(mesh);
         return mesh;
@@ -871,12 +850,10 @@ export class GuofengSceneEngine {
           if (z.baselineMesh) {
             z.baselineMesh.material.uniforms.uDepthTex.value = newDepth;
             z.baselineMesh.material.uniforms.uComposedDepthTex.value = newDepth;
-            z.baselineMesh.material.uniforms.uNormalTex.value = newNorm;
             if (newClpd) z.baselineMesh.material.uniforms.uClpdSemTex.value = newClpd;
           }
           z.layerMeshes.forEach((m) => {
             m.material.uniforms.uComposedDepthTex.value = newDepth;
-            m.material.uniforms.uNormalTex.value = newNorm;
             if (newClpd) m.material.uniforms.uClpdSemTex.value = newClpd;
           });
           z.baseTextures.push(newDepth, newNorm);
@@ -1152,6 +1129,7 @@ export class GuofengSceneEngine {
     const activeStyle = renderStyleOverride !== null && renderStyleOverride !== undefined ? renderStyleOverride : this.state.renderStyle;
     const useBaseline =
       groupName === "baseline" ||
+      (activeStyle === 0 && viewMode === 0 && this.state.explode < 0.01) ||
       viewMode === 1 ||
       viewMode === 5 ||
       ((viewMode === 2 || viewMode === 3) && depthSource >= 0);
@@ -1173,12 +1151,8 @@ export class GuofengSceneEngine {
         u.uEnableSrBoost.value = this.state.enableSrBoost && groupName === "ours" ? 1.0 : 0.0;
         u.uUhdLoaded.value = z.uhdBlend;
         u.uZoomBoost.value = zoomBoost;
-        u.uInpaintReveal.value = this.state.inpaintReveal;
         u.uEnableWater.value = this.state.enableWater ? 1.0 : 0.0;
         u.uEnableAerial.value = this.state.enableAerial ? 1.0 : 0.0;
-        u.uLightingMode.value = this.state.lightingMode;
-        u.uContourPulse.value = this.state.contourPulse;
-        u.uInkWipe.value = this.state.inkWipe;
         u.uEnableSplit.value = splitEnabled ? 1.0 : 0.0;
         u.uSplitX.value = this.state.splitX;
         u.uClipSide.value = clipSide;
@@ -1381,20 +1355,8 @@ export class GuofengSceneEngine {
 
     this._updateLivingElements(dt);
 
-    if (this.state.enableDof && this.rt) {
-      this.renderer.setRenderTarget(this.rt);
-      this._renderAllPasses();
-      this.renderer.setRenderTarget(null);
-      this.renderer.clear();
-      this.dofMat.uniforms.uColorTex.value = this.rt.texture;
-      this.dofMat.uniforms.uDepthTex.value = this.rt.depthTexture;
-      this.dofMat.uniforms.uFocusDepth.value = this.state.focusDepth;
-      this.dofMat.uniforms.uAperture.value = this.state.dofAperture;
-      this.renderer.render(this.dofScene, this.dofCamera);
-    } else {
-      this.renderer.setRenderTarget(null);
-      this._renderAllPasses();
-    }
+    this.renderer.setRenderTarget(null);
+    this._renderAllPasses();
 
     if (this.onStateChange) {
       const zoomBoost = THREE.MathUtils.clamp((this.camCurrent.zoom - 1.1) / 1.6, 0.0, 1.0);

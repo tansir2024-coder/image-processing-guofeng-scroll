@@ -22,14 +22,19 @@ import torch
 from pipeline.config import ASSETS_DIR, PROJECT_ROOT, SCENES_DIR, PipelineConfig
 from pipeline.depth_methods import get_composable_schema
 from pipeline.runner import apply_scribbles_to_scene, compose_scene_depth, run_pipeline
+from pipeline.v8.runner_v8 import run_v8_pipeline
 from pipeline.superres import DetailEnhancer
+from pipeline.teammate_runner import TEAMMATE_DIR, run_teammate_pipeline
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
 
 UPLOADS_DIR = ASSETS_DIR / "uploads"
+VERSIONS_DIR = ASSETS_DIR / "versions"
 UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 SCENES_DIR.mkdir(parents=True, exist_ok=True)
+VERSIONS_DIR.mkdir(parents=True, exist_ok=True)
+TEAMMATE_DIR.mkdir(parents=True, exist_ok=True)
 
 app = FastAPI(title="Guofeng Scroll 3D API", version="1.0.0")
 
@@ -41,8 +46,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Mount generated scenes directory so frontend can fetch textures directly
+# Mount generated scenes, preserved historical versions & teammate showcase directories
 app.mount("/assets/scenes", StaticFiles(directory=str(SCENES_DIR)), name="scenes")
+app.mount("/assets/versions", StaticFiles(directory=str(VERSIONS_DIR)), name="versions")
+app.mount("/assets/teammate", StaticFiles(directory=str(TEAMMATE_DIR)), name="teammate")
 
 # In-memory job tracker & GPU lock (serializes heavy CUDA operations on 8GB VRAM)
 _gpu_lock = threading.Lock()
@@ -123,22 +130,73 @@ def health() -> Dict:
     }
 
 
-@app.get("/api/scenes")
-def list_scenes() -> Dict:
+def _collect_scenes_in_dir(root_dir: Path, url_prefix: str) -> list[Dict]:
     scenes = []
-    if SCENES_DIR.exists():
-        for folder in sorted(SCENES_DIR.iterdir()):
+    if root_dir.exists():
+        for folder in sorted(root_dir.iterdir()):
             manifest_path = folder / "manifest.json"
             if folder.is_dir() and manifest_path.exists():
                 try:
                     data = json.loads(manifest_path.read_text(encoding="utf-8"))
                     if data.get("version", 1) < 2 or "zones" not in data:
                         continue
-                    data["baseUrl"] = f"/assets/scenes/{folder.name}"
+                    data["baseUrl"] = f"{url_prefix}/{folder.name}"
                     scenes.append(data)
                 except Exception as exc:
                     logger.warning("Skipping corrupt manifest %s: %s", manifest_path, exc)
-    return {"scenes": scenes}
+    return scenes
+
+
+@app.get("/api/scenes")
+def list_scenes(version: Optional[str] = None) -> Dict:
+    if version and version != "latest":
+        safe_v = re.sub(r"[^a-zA-Z0-9_.-]+", "", version)
+        v_dir = VERSIONS_DIR / safe_v
+        if not v_dir.exists():
+            raise HTTPException(status_code=404, detail=f"Version {safe_v} not found")
+        return {"version": safe_v, "scenes": _collect_scenes_in_dir(v_dir, f"/assets/versions/{safe_v}")}
+    return {"version": "latest", "scenes": _collect_scenes_in_dir(SCENES_DIR, "/assets/scenes")}
+
+
+@app.get("/api/versions")
+def list_versions() -> Dict:
+    """List latest + all preserved playable historical versions for 1-click in-browser comparison."""
+    versions = [
+        {
+            "id": "latest",
+            "label": "✨ v8 最新版 (真深度 LDI + 真色域)",
+            "notes": "v8 真深度遮挡感知 LDI：连续面无缝衔接 + 真实遮挡 1px 撕裂 + 分块 SDXL 补全 + sRGB 真色彩",
+            "scenesCount": len(_collect_scenes_in_dir(SCENES_DIR, "/assets/scenes")),
+        }
+    ]
+    if VERSIONS_DIR.exists():
+        hist_items = []
+        for vdir in sorted([p for p in VERSIONS_DIR.iterdir() if p.is_dir()], reverse=True):
+            meta_file = vdir / "version_meta.json"
+            meta = {}
+            if meta_file.exists():
+                try:
+                    meta = json.loads(meta_file.read_text(encoding="utf-8-sig"))
+                except Exception:
+                    meta = {}
+            sc_list = _collect_scenes_in_dir(vdir, f"/assets/versions/{vdir.name}")
+            if not sc_list:
+                continue
+            hist_items.append(
+                (
+                    int(meta.get("order", 0)),
+                    vdir.name,
+                    {
+                        "id": vdir.name,
+                        "label": meta.get("label", f"📜 历史 · {vdir.name}"),
+                        "notes": meta.get("notes", ""),
+                        "scenesCount": len(sc_list),
+                    },
+                )
+            )
+        hist_items.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        versions.extend(item[2] for item in hist_items)
+    return {"versions": versions}
 
 
 @app.get("/api/scenes/{scene_id}")
@@ -173,8 +231,8 @@ def _run_upload_job(
     try:
         with _gpu_lock:
             _release_roi_enhancer()
-            cfg = PipelineConfig(num_layers=num_layers if num_layers > 0 else 5, dilation_px=dilation_px)
-            manifest = run_pipeline(
+            cfg = PipelineConfig(num_layers=num_layers if num_layers > 0 else 6, dilation_px=dilation_px)
+            manifest = run_v8_pipeline(
                 image_path=upload_path,
                 scene_id=scene_id,
                 title=title,
@@ -182,7 +240,8 @@ def _run_upload_job(
                 style=style,
                 output_root=SCENES_DIR,
                 config=cfg,
-                adaptive_layers=(num_layers <= 0),
+                num_layers=num_layers if num_layers > 0 else None,
+                reuse_cached_models=False,
                 progress_cb=progress_cb,
             )
             manifest["baseUrl"] = f"/assets/scenes/{scene_id}"
@@ -358,6 +417,59 @@ def scribble_refine(scene_id: str, req: ScribbleRefineRequest) -> Dict:
         raise HTTPException(status_code=404, detail="Scene not found")
     scribbles = [s.model_dump() for s in req.scribbles]
     return apply_scribbles_to_scene(scene_dir, scribbles, weights=(req.w1, req.w2, req.w3))
+
+
+@app.get("/api/teammate/scenes")
+def list_teammate_scenes() -> Dict:
+    """List all deployed teammate (`guhua-stereo-viewer`) showcase scenes & artifacts."""
+    items = []
+    if TEAMMATE_DIR.exists():
+        order = {"xishan_crop": 0, "shenzhou_pavilion": 1, "zhashibiao_album": 2}
+        folders = sorted(
+            [p for p in TEAMMATE_DIR.iterdir() if p.is_dir()],
+            key=lambda p: (order.get(p.name, 99), p.name),
+        )
+        for folder in folders:
+            mp = folder / "manifest.json"
+            if not mp.exists():
+                continue
+            try:
+                data = json.loads(mp.read_text(encoding="utf-8"))
+                data["baseUrl"] = f"/assets/teammate/{folder.name}"
+                items.append(data)
+            except Exception as exc:
+                logger.warning("Skipping corrupt teammate manifest %s: %s", mp, exc)
+    return {"scenes": items, "repo": "tpuyoung123/guhua-stereo-viewer", "commit": "0dfdd0e"}
+
+
+@app.post("/api/teammate/run-current/{scene_id}")
+def run_teammate_on_scene(scene_id: str, use_slimsam: bool = False) -> Dict:
+    """Run teammate's full pipeline on an existing gallery painting (e.g., uploaded painting)."""
+    src_scene = SCENES_DIR / scene_id
+    src_manifest_path = src_scene / "manifest.json"
+    if not src_manifest_path.exists():
+        raise HTTPException(status_code=404, detail="Source scene not found")
+    src_meta = json.loads(src_manifest_path.read_text(encoding="utf-8"))
+    # Pick overview or first zone base texture as input
+    candidate = src_scene / "overview.jpg"
+    if not candidate.exists():
+        candidate = src_scene / "zone_0" / "base.jpg"
+    if not candidate.exists():
+        raise HTTPException(status_code=404, detail="Source image not found")
+
+    tm_id = f"custom_{scene_id}"
+    with _gpu_lock:
+        _release_roi_enhancer()
+        manifest = run_teammate_pipeline(
+            scene_id=tm_id,
+            image_path=candidate,
+            title=src_meta.get("title", scene_id),
+            subtitle="由当前画作实时运行队友管线生成",
+            linked_scene_id=scene_id,
+            use_slimsam=use_slimsam,
+        )
+    manifest["baseUrl"] = f"/assets/teammate/{tm_id}"
+    return manifest
 
 
 # Optional static mount for built frontend (single-command production serving)

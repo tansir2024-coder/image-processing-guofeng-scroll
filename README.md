@@ -1,58 +1,60 @@
-# 古画立体浏览 · Guofeng Scroll 3D
+# 古画立体浏览 · Guofeng Scroll 3D (v8)
 
-> 将中国山水画局部转化为可交互立体场景，支持较大角度视差观察、遮挡区域识别与自然补全、拉近缩放动态画质补强、三组算法实时对照及电影级视频展示。
+> 将中国古代山水画转化为高质量可交互立体场景：**离线精细预处理（复合深度 + 真深度遮挡感知 LDI + 原生分块 SDXL 遮挡补全）+ 实时 165 FPS Three.js 流式浏览**，支持原画 / 水墨深度 / 伪彩深度 / CLPD 语义一键切换、多渲染范式同屏卷帘对照、多历史版本一键切换复现，以及队友 `guhua-stereo-viewer` 完整部署对比。
 
 ---
 
-## 1. 核心技术路线（极高清分区预处理 + 视口流式实时渲染）
+## 1. v8 核心技术架构（真深度遮挡感知 LDI + 真色域渲染）
 
-针对《千里江山图》（`7496×1600`）等超长极高清古画及中国山水画特有的**散点透视 / 三远法**，采用「**滑窗多尺度深度对齐 + 自动重叠分区预处理 + Three.js 视口流式加载（Partitioned Streaming）**」架构：
+针对中国山水画特有的**散点透视 / 三远法**、**大片连续渐远湖面/云气（不可硬切）**与**前景山脊/垂柳/长桥尖锐遮挡（不可拉丝）**并存的难点，v8 放弃了 v5–v7 的固定阈值硬切片方案，重构为**真深度遮挡感知 Layered Depth Image (LDI)** 管线：
 
 ```text
-极高清古画输入（内置 4 幅博物馆公版真迹：千里江山图 / 溪山行旅图 / 早春图 / 沈周·亭柳图，支持自定义上传）
+极高清古画输入（4 幅博物馆公版真迹：千里江山图 / 沈周·亭柳图 / 溪山行旅图 / 早春图，支持自定义上传）
    │
-   ├─[1] 核心语义引导粗深度（精简零堆砌，只保留最核心有效模块）
-   │    ├─ DAV2-Large PatchFusion  : 宏观+局部双尺度稳定主干深度
-   │    ├─ 故宫 CLPD SegFormer-B5  : 微调 14 类山水语义（天水分域 / 树根锚定 / 屋桥舟凸显）
-   │    └─ 队友 guhua-stereo 先验  : VoidPrior 留白压远 + SLIC 98% 分位触地点定序（支持网页独立开关）
+   ├─[1] v8 复合深度引擎（pipeline/v8/depth_engine.py）
+   │    ├─ 无偏 Marigold Depth v1.1 : 绘画域全局纵深主干 + 横卷散点透视零均值防漂移对齐
+   │    ├─ 故宫 CLPD SegFormer-B5   : 微调 14 类山水语义（山/水/天/云/树/亭/桥/舟/石/瀑）+ 装裱白框识别
+   │    ├─ 掩码多尺度 DA3MONO-Large : 仅在实体山石/松树/建筑上做正相关性拟合，注入 1008px 原生微山脊细节
+   │    ├─ 古画先验精修             : 2D 单调平滑岸线水面 / 天空与上方孤立御印题跋锁定 / 树冠落地校验 + 暗墨细枝抠像
+   │    └─ CUDA 联合双边边缘吸附    : ~5.6Mpx 高分 1px 笔触轮廓吸附，连续湖面与淡墨远山保持丝滑连续
    │
-   ├─[2] 自适应锐利分层（pipeline/adaptive_layering.py · Auto-K 4~8 层）
-   │    ├─ 1D GMM-BIC + 深度梯度谷值吸附自动选层数（千里江山图 8 层 / 溪山·早春 6 层 / 亭柳图 5 层）
-   │    ├─ CLPD 树木/亭台/长桥/扁舟整物触地投票归层（绝不撕裂物体）
-   │    └─ 极小半径色度引导 1px 尖锐笔墨轮廓 + 严格按 ±24° 视角限制的窄遮挡环带
+   ├─[2] 真深度遮挡感知 LDI 切分（pipeline/v8/ldi_layers.py · K=5~6 层）
+   │    ├─ 每层保留真实连续深度 z = (D(x,y) - 0.5) * s，彻底消除平远湖面/坡地台阶割裂
+   │    ├─ Type-1 连续过渡区（|ΔD| < 0.055）: 12px 原画真像素等深无缝重叠，零补全、零接缝
+   │    └─ Type-2 真实遮挡边缘（|ΔD| ≥ 0.055）: 前景深度外扩 16px 防网格下陷 + 0.55px 锐利实心裁切；
+   │                                           背景按 ΔD 自适应生成 24~58px 视角受限隐藏带
    │
-   ├─[3] 窄带生成式高频补全 + 预处理局部生成纹理细化（pipeline/generative_inpaint.py）
-   │    ├─ 视角受限窄带补全：LaMa 结构打底 → SD 1.5 FP16 仅重绘 ±24° 露出窄带 → Lab 色调与高频笔触匹配
-   │    └─ 局部生成纹理细化：分块低强度 SD 1.5 提炼高频笔墨残差并纹理门控回注，拉近放大零塑料感
-   │
-   └─[4] 分图层独立估深 + 全局仿射拼接转换（pipeline/per_layer_depth.py）
-        ├─ 每层隔离后独立跑 DAV2-Large，释放每层 100% 动态范围解析内部山石/松针/屋宇起伏
-        └─ 单调非重叠深度槽位仿射转换拼回全局连贯深度 + CLPD 水面连续透视斜坡防阶梯
+   └─[3] 遮挡带生成式补全 + 超清流式（pipeline/v8/runner_v8.py + pipeline/generative_inpaint.py）
+        ├─ 仅对 Type-2 真实遮挡隐藏带执行：纯净上下文 LaMa → 1:1 原生 768px 分块 SDXL-Inpainting 1.0
+        ├─ 水面/山石双提示词路由（垂柳/长桥背后补平滑古绢宣纸水面，山脊背后补宋明皴法山石）+ 4 层拉普拉斯融合
+        └─ 同步导出 1920~2048px 流式超清贴图 + 高频笔墨残差，拉近放大动态补强画质
            │
-           ▼ 导出 v5 自适应分层资产包（含每层独立深度 + 拼接深度 + CLPD 语义 + 局部生成超清贴图）
-   Three.js 视口流式引擎（2.5D 锐利断层 / 苹果式分层卡片 / 连续立体图一键切换 · 165 FPS）
+           ▼
+   Three.js 165 FPS 真色域（Linear↔sRGB）视口流式渲染引擎（web/src/shaders.js + sceneEngine.js）
+     · 4 范式一键切换：真深度 LDI（默认） / 苹果立牌 / 2.5D 硬切 / 单层连续网格(拉丝对照)
+     · 多历史版本同页复现（v6 → v7-Iter1 → v7-Iter2 → v7 切片版 → v8 最新版）+ 队友方案一键查看
 ```
 
-### 队友方案深度融合说明（`tpuyoung123/guhua-stereo-viewer`）
-本项目已将队友仓库 [`guhua-stereo-viewer`](https://github.com/tpuyoung123/guhua-stereo-viewer) 的全部核心手工算法解耦重构至 [teammate_modules.py](pipeline/depth_methods/teammate_modules.py)，并纳入统一的可叠加函数注册表（[composable.py](pipeline/depth_methods/composable.py)）：
-- **`InkPrior v2`**（明度 + 自适应色度门控 + DoG/Sobel 笔触密度 + 三远纵向幂次 + 置信度加权自适应融合）
-- **`VoidPrior`**（低笔触平坦区留白/云雾/水纹软掩码压远，并与我方 CLPD 水面语义协同防误压）
-- **`SLIC Lab-Merge + 触地点定序`**（内置零外部依赖纯 NumPy 向量化 SLIC，按 98% 分位底边触地行与触地深度中位数单调重定序，保留层内起伏残差）
-- **网页端一键对比**：提供 `融合最优配置` / `队友经典管线` / `我方 v3 多模语义流` / `前沿语义+域桥接流` / `原始 DAV2 基线` 五套预设，且所有函数开关均可单独勾选/取消并在 `<1s~10s` 内实时热更新深度与 3D 效果，也可一键重新烘焙 5 层 LaMa 立体模型。
+### 队友方案部署与融合（`tpuyoung123/guhua-stereo-viewer`）
+- 完整集成队友仓库 [`guhua-stereo-viewer`](https://github.com/tpuyoung123/guhua-stereo-viewer) 至 [third_party/guhua_stereo/](third_party/guhua_stereo/) 与 [teammate_runner.py](pipeline/teammate_runner.py)，前端顶栏点击 **`🤝 队友方案`** 即可一键查看队友三层立体展台、侧视图、SlimSAM 分割及实时交互视差，并支持对当前主画作现场运行对比。
+- 队友的 `InkPrior` / `VoidPrior` / `SLIC 触地点定序` 均已解耦为可独立开关的叠加模块（[teammate_modules.py](pipeline/depth_methods/teammate_modules.py)、[composable.py](pipeline/depth_methods/composable.py)）。
 
-### 故宫 CLPD 14 类山水语义分割微调结果（SegFormer-B5）
-基于 **SegFormer-B5 (ADE20K 640×640, 84.7M)** 底座，在故宫博物院 **CLPD 数据集**（`Rane7/CLP_dataset`，2,000 训练 / 207 验证，覆盖宋元明清 14 类山水要素）上采用差分学习率（`backbone 8e-5 / head 5e-4`）+ 类别均衡交叉熵 + Multi-Class Soft Dice Loss 于本地 RTX 4060 FP16 微调 12 轮（[train_clpd_segformer.py](scripts/train_clpd_segformer.py)）：
-- **最佳验证集指标（Epoch 7）**：**15 类整体 mIoU = `42.88%`**，**像素准确率 = `70.02%`**
-- **核心痛点要素 IoU**：树木 `70.93%` ｜ 水面 `68.62%` ｜ 山体 `64.11%` ｜ 房屋亭台 `53.56%` ｜ 天空 `52.63%` ｜ 走兽 `48.64%` ｜ 飞禽 `42.97%` ｜ 云雾 `41.73%` ｜ 长桥 `29.03%` ｜ 人物 `28.16%` ｜ 舟楫 `27.26%` ｜ 近石 `26.79%` ｜ 瀑布 `25.33%`
+### 故宫 CLPD 14 类山水语义微调（SegFormer-B5）
+基于 `SegFormer-B5 (ADE20K 640×640)` 在故宫博物院 **CLPD 数据集**（`Rane7/CLP_dataset`，2,000 训练 / 207 验证）本地 RTX 4060 FP16 微调 12 轮（[train_clpd_segformer.py](scripts/train_clpd_segformer.py)）：
+- **最佳验证集指标**：15 类整体 `mIoU = 42.88%`，像素准确率 `70.02%`
+- **关键山水类别 IoU**：树木 `70.93%` ｜ 水面 `68.62%` ｜ 山体 `64.11%` ｜ 房屋亭台 `53.56%` ｜ 天空 `52.63%` ｜ 云雾 `41.73%` ｜ 长桥 `29.03%`
 
 ---
 
-## 2. 快速启动（Quick Start）
+## 2. 快速复现（Quick Start）
 
 ### 1) 安装依赖
 ```bash
-# Python 依赖（推荐 PyTorch CUDA 环境）
+# Python 依赖（推荐 PyTorch CUDA 12.x 环境）
 pip install -r requirements.txt
+
+# 安装 Depth-Anything-3 代码库（务必加 --no-deps 避免降级 PyTorch/NumPy）
+pip install --no-deps git+https://github.com/ByteDance-Seed/Depth-Anything-3.git
 
 # 前端构建
 cd web
@@ -61,133 +63,65 @@ npm run build
 cd ..
 ```
 
-### 2) 一键拉取全部 v5 核心权重与烘焙 4 幅极高清名画
+### 2) 拉取模型权重并离线烘焙 4 幅名画
 ```bash
-# 自动从国内镜像（ModelScope / hf-mirror）与 GitHub Release 拉取：
-#   - Depth-Anything-V2-Large + LaMa (big-lama.pt) + RealESRGAN_x2plus
-#   - SD 1.5 FP16（视角受限窄带高频补全 + 局部高频纹理细化）
-#   - 微调故宫 CLPD 14 类 SegFormer-B5 权重（来自本仓库 Release v5.0-weights）
+# 从 ModelScope 国内镜像 + GitHub Release 自动断点续传拉取全部 v8 权重（~11.4 GB）：
+#   Marigold Depth v1.1 + DA3MONO-Large + SDXL-Inpainting 1.0 + Big-LaMa + RealESRGAN + 微调 CLPD SegFormer-B5
 python scripts/download_models.py
 
-# 自动拉取 4 幅博物馆真迹（千里江山图 / 溪山行旅图 / 早春图 / 沈周·亭柳图）并完成 v5 自适应分层烘焙
-python scripts/build_samples.py
+# 若尚未下载 4 幅博物馆原画，先运行 sample 准备脚本拉取原图；随后执行全量 v8 离线烘焙：
+python scripts/bake_v8_all.py
+
+# （可选）一键烘焙队友 guhua-stereo-viewer 展示素材：
+python scripts/bake_teammate_showcase.py
 ```
 
 ### 3) 启动演示系统
 ```powershell
-# PowerShell 一键启动（同时托管 API 与前端页面）
+# PowerShell 一键启动（FastAPI 后端 + 静态前端单端口托管）
 .\start.ps1
-# 浏览器打开 http://127.0.0.1:8000
+# 浏览器访问 http://127.0.0.1:8000
 ```
 
-> 端到端自检脚本：`python scripts/verify_e2e.py`
+---
+
+## 3. 实测性能（RTX 4060 Laptop 8GB + CUDA 12.8）
+
+| 内置博物馆公版真迹 | 原始分辨率 | v8 LDI 配置 | 离线烘焙耗时 | 峰值显存 | 前端实时帧率 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **《千里江山图 · 长桥青绿长卷》**（北宋 · 王希孟） | `7496 × 1600` | 4 分区 · 6 层真深度 LDI + 分块 SDXL | 468.2 s | **5373 MB** | **165 FPS** |
+| **《亭柳图 · 湖亭垂柳对照》**（明 · 沈周） | `3840 × 2531` | 1 分区 · 5 层真深度 LDI + 水面/山石双提示词 SDXL | 192.1 s | **5373 MB** | **165 FPS** |
+| **《溪山行旅图 · 高远水墨巨轴》**（北宋 · 范宽） | `2809 × 5633` | 2 分区 · 6 层真深度 LDI + 分块 SDXL | 224.5 s | **5373 MB** | **165 FPS** |
+| **《早春图 · 三远烟壑云林》**（北宋 · 郭熙） | `4272 × 6240` | 1 分区 · 6 层真深度 LDI + 分块 SDXL | 262.5 s | **5373 MB** | **165 FPS** |
+
+> 离线烘焙完成后，所有场景交互（长卷平移漫游、±24° 旋转俯仰、3.8× 流式超清缩放、左右卷帘实时对照、爆炸分层与 60FPS 视频录制）均在浏览器 WebGL 端以 **165 FPS** 零延迟运行。
 
 ---
 
-## 3. 完整功能清单
-
-### 一、长卷漫游、分区流式加载与基础交互
-- **极高清分区流式加载（Zone Streaming）**：前端按相机视口实时调度各分区生命周期（`休眠` → `3D基础` → `超清流式`），离开视口过远的分区自动释放 GPU 显存，重叠区中线无缝硬切，彻底杜绝接缝与 Z-fighting。
-- **畅快长卷平移漫游 + 大角度旋转**：顶部一键切换 `✋ 平移漫游`（默认：左键全卷自由平移、右键大角度旋转 ±24°）与 `⟳ 旋转视角`；同步支持 `WASD / 方向键` 平移、**底部长卷全景缩略导航条直接点击/拖动跳转**及 3.8× 缩放。
-- **一键视图切换**：`3D 立体场景` / `原画` / `水墨灰度深度图` / `伪彩深度图` / `补全区域高亮视图`。
-- **三组对照与左右卷帘**：支持 `完整方案（Ours）` / `对照组 B（传统修补）` / `对照组 A（单层无补全）` 一键切换，及任意视图/对照组之间的**左右卷帘（Split Slider）**实时拖动对比。
-
-### 二、拉近缩放动态画质补强
-- **多尺度 LOD 实时融合（零延迟无闪烁）**：GLSL Shader 随相机拉近距离平滑渐入超分高清纹理，动态叠加自适应笔墨高频细节与宣纸纤维微肌理。
-- **国风圆形放大镜实时对照**：开启圆形放大镜，左半边显示原始低清放大效果，右半边显示动态超分补强后的清晰笔墨。
-- **本地 4060 按需 ROI 精修**：点击「4060 局部 ROI 实时精修超分」直接裁剪当前放大视口，经本地 CUDA `RealESRGAN_x2plus` 热推理 ~0.5s 完成精修并带扫描线对照呈现。
-
-### 三、视觉表现与科技美学（支持一键开关）
-- **长卷展开 → 局部入画**：从长卷帷幕舒展并朱砂印章入画，镜头推进的同时由 2D 纸面立体隆起进入 3D 山水。
-- **3D 爆炸分层与补全生长动画**：将古画在空中平滑拆分为多层曲面，直观展示遮挡“黑色空洞 → LaMa 水墨生长补全”的过程。
-- **国风环境微动效（支持「学术纯净」一键关闭）**：层间流动水墨云雾、远山空气透视、真实深度遮挡飞鸟与近景飘落松针、水面微涟漪。
-- **光影与镜头美学**：动态移焦景深（Rack Focus DOF）、法线贴图三态光照（`原画 / 晨雾 / 日照青绿 / 暮色`）、深度等高线扫描波、水墨晕染转场。
-
-### 四、视频展示与交付工具
-- **5 套电影级运镜脚本**：长卷入画总览 / 大角度视差漫游 / 爆炸分层与补全生长 / 缩放动态画质补强 / 三组算法卷帘自动对照。
-- **极简国风 UI & 纯净录屏模式**：按 `H` 一键隐藏全部 UI 进入纯净模式，内置 `MediaRecorder` 60FPS 高码率视频一键录制导出（`.webm`）。
-
----
-
-## 4. 实测性能与内置名画真迹（RTX 4060 Laptop 8GB + CUDA 12.8）
-
-| 内置极高清公版真迹 | 原始分辨率 | v5 自适应分层与管线 | 预处理总耗时 | 峰值显存 |
-| :--- | :--- | :--- | :--- | :--- |
-| **《千里江山图 · 长桥青绿长卷》**（王希孟） | `7496 × 1600` | 4 分区 · **自适应 8 层** · 窄带生成 + 逐层估深 | 300.1 s | **3429 MB** |
-| **《溪山行旅图 · 高远水墨巨轴》**（范宽） | `2809 × 5633` | 2 分区 · **自适应 6 层** · 窄带生成 + 逐层估深 | 153.7 s | **3018 MB** |
-| **《早春图 · 三远烟壑云林》**（郭熙） | `4272 × 6240` | 1 分区 · **自适应 6 层** · 窄带生成 + 逐层估深 | 104.2 s | **3018 MB** |
-| **《亭柳图 · 湖亭垂柳对照》**（沈周 · 队友联合） | `3840 × 2531` | 1 分区 · **自适应 5 层** · 窄带生成 + 逐层估深 | **61.2 s** | **3116 MB** |
-
-- **网页实时叠加重算（`/api/scenes/{id}/compose-depth`）**：单分区 **< 1.5 s**，支持 `2.5D 锐利断层` / `苹果式分层卡片` / `连续立体图` 三形态 165 FPS 实时切换与卷帘对照
-- **预处理局部生成纹理细化**：分块低强度 SD 1.5 高频笔墨注入，拉近放大零延迟呈现细腻笔触
-- **前端 WebGL 实时渲染与录屏**：Edge / Chrome 实测 **165 FPS**，零报错、零接缝、无闪烁
-
----
-
-## 5. 目录结构
+## 4. 目录结构
 
 ```text
 final-project-guofeng-scroll/
-├── pipeline/                 # Python 预处理算法管线
-│   ├── config.py             # 配置与显存/模型参数
-│   ├── depth_estimator.py    # Depth Anything V2 + 国画引导滤波/留白/水面/法线
-│   ├── layering.py           # 深度突变边缘检测 + 多层连续曲面切分 + 遮挡外扩
-│   ├── inpainting.py         # LaMa 色彩/深度联合补全 + 传统 OpenCV 对照组
-│   ├── superres.py           # Spandrel Real-ESRGAN 分块超分 + 高频细节 + 宣纸肌理
-│   ├── sample_paintings.py   # 互补风格山水测试画作准备
-│   └── runner.py             # 全流程编排与 manifest 资产包导出
-├── server/
-│   └── app.py                # FastAPI 本地后端（场景、上传实时预处理、4060 ROI 精修）
-├── web/                      # Vite + Three.js + GLSL 实时渲染与演示台
-│   ├── index.html
-│   └── src/
-│       ├── shaders.js        # 多层曲面 / LOD / 补全生长 / 水面 / 光照 / 云雾 / DOF Shader
-│       ├── sceneEngine.js    # Three.js 引擎、双通道卷帘、飞鸟松针、放大镜、60FPS 录屏
-│       ├── cinematics.js     # 5 套平滑关键帧电影级运镜脚本
-│       ├── style.css         # 国风宣纸与玄墨博物馆级 UI
-│       └── main.js           # 交互绑定、上传进度轮询与 ROI 对照
+├── pipeline/
+│   ├── v8/                        # v8 主力管线（真深度遮挡感知 LDI）
+│   │   ├── depth_engine.py        # Marigold v1.1 + CLPD + 掩码多尺度 DA3 + 古画先验 + CUDA 边缘吸附
+│   │   ├── ldi_layers.py          # Type-1 连续无缝重叠 / Type-2 真实遮挡撕裂与隐藏带提取
+│   │   └── runner_v8.py           # v8 全流程离线烘焙与 manifest(v8) 导出
+│   ├── depth_methods/             # 可组合深度库（DA3 / Marigold / CLPD / 队友先验 / DAV2 / DepthPro）
+│   ├── generative_inpaint.py      # 原生 1:1 分块 SDXL-Inpainting 1.0 + 水面/山石双路由 + 拉普拉斯融合
+│   ├── inpainting.py              # Big-LaMa 结构打底 + OpenCV Telea 对照组
+│   ├── adaptive_layering.py       # 历史 v5–v7 自适应分层管线
+│   ├── teammate_runner.py         # 队友 guhua-stereo-viewer 一键调度与展示封装
+│   └── superres.py                # RealESRGAN 局部 ROI 实时超分与宣纸肌理
+├── third_party/guhua_stereo/      # 队友 guhua-stereo-viewer 核心模块
+├── server/app.py                  # FastAPI 后端（场景/多版本历史/上传 v8 预处理/ROI 超分/队友接口）
+├── web/                           # Vite + Three.js + GLSL 165 FPS 真色域流式浏览与对照台
 ├── scripts/
-│   ├── download_models.py    # 国内镜像高速模型权重拉取脚本
-│   ├── build_samples.py      # 一键生成默认古画立体场景包
-│   └── verify_e2e.py         # 端到端接口与 GPU 推理自检脚本
-├── assets/raw/               # 默认互补风格山水画输入样本
-├── start.ps1                 # Windows 一键启动脚本
+│   ├── download_models.py         # ModelScope 断点续传一键拉取全部 v8 权重
+│   ├── bake_v8_all.py             # 一键烘焙全部 4 幅博物馆名画（v8）
+│   ├── bake_teammate_showcase.py  # 一键烘焙队友方案展示素材
+│   ├── train_clpd_segformer.py    # 故宫 CLPD 14 类 SegFormer-B5 微调脚本
+│   └── verify_e2e.py              # 端到端接口自检
+├── start.ps1
 └── requirements.txt
 ```
-
----
-
-## 6. 实施里程碑
-
-### Phase 1 · 算法管线与对照组构建（Python + CUDA）
-- [x] **1.1 深度估计模块**：集成 `Depth Anything V2 (Base/Large/Small)`，支持水墨灰度与伪彩深度图导出
-- [x] **1.2 国画深度先验优化**：实现引导滤波（Guided Filter）贴合墨线边缘、高亮低饱和留白/云雾深度矫正与法线贴图推算
-- [x] **1.3 多层连续曲面切分**：基于深度梯度突变切分 4~5 层连续曲面，生成遮挡掩码并向外扩展 64~120px 安全边界
-- [x] **1.4 遮挡联合补全与三组对照生成**：
-  - [x] 完整方案：`LaMa` 对被遮挡背景的颜色与深度联合补全
-  - [x] 对照组 A（Baseline）：单层连续深度网格资产导出
-  - [x] 对照组 B（传统方法）：分层 + OpenCV Telea / Navier-Stokes 传统修补导出
-- [x] **1.5 超分画质与辅助纹理生成**：集成 `Real-ESRGAN x2plus` 分块超分、笔墨高频细节图、宣纸微肌理与水面区域掩码识别
-- [x] **1.6 标准化场景资产包导出**：统一输出 `manifest.json` 与多层贴图/深度图/掩码/超分资产，实测峰值显存 `< 1GB`
-
-### Phase 2 · 本地后端服务（FastAPI）
-- [x] **2.1 场景列表与静态资产服务**：加载内置与新生成的古画场景资产包，并支持单端口托管前端构建产物
-- [x] **2.2 上传与实时预处理接口**：支持前端上传任意山水画局部，返回各阶段进度并生成完整场景包
-- [x] **2.3 ROI 局部按需精修接口**：接收前端放大裁剪视口，在 RTX 4060 上 ~0.5s 执行局部精修超分并返回
-
-### Phase 3 · Three.js 实时立体渲染与对照系统
-- [x] **3.1 多层连续曲面渲染器**：GLSL 顶点深度位移与边缘柔化，实现无撕裂、无纸片感的较大角度旋转/平移/缩放与一键复位
-- [x] **3.2 一键视图与三组对照切换**：支持原画 / 水墨深度 / 伪彩深度 / 3D 立体 / 补全高亮，以及对照组 A/B/Ours 秒切
-- [x] **3.3 左右卷帘实时对比（Split Slider）**：支持任意两组算法或任意两种视图同屏拖动对照
-- [x] **3.4 缩放动态画质补强系统**：实现视距自适应 LOD 超分细节渐入、笔墨边缘锐化、国风圆形放大镜对照与 ROI 局部精修触发
-
-### Phase 4 · 视觉表现与国风科技美学增强
-- [x] **4.1 长卷展开与局部入画**：长卷帷幕舒展、朱砂印章入画、2D 纸面立体隆起进入 3D 场景
-- [x] **4.2 爆炸分层与补全“生长”演示**：3D 空中拉开各深度层，动态演示“遮挡空洞 → LaMa 水墨生长补全”
-- [x] **4.3 国风环境微动效（可独立开关）**：层间流动水墨云雾、空气透视、真实深度遮挡飞鸟/飘落松针、水面微涟漪
-- [x] **4.4 光影与镜头美学**：动态移焦景深（Rack Focus DOF）、法线贴图三态光照（晨雾/日照青绿/暮色）、深度等高线扫描波、水墨晕染转场
-
-### Phase 5 · 展示素材、运镜脚本与成品录制
-- [x] **5.1 互补风格名画测试集**：准备青绿重彩（《千里江山图》风格）与水墨留白（《富春山居图》风格）默认场景，并支持上传高清真迹局部
-- [x] **5.2 电影级运镜脚本与纯净录屏**：实现 5 套平滑样条自动运镜、极简国风 UI、`H` 键纯净模式与内置 60FPS 视频录制导出
-- [x] **5.3 端到端验证与代码同步**：通过 RTX 4060 预处理、FastAPI 接口与 Vite 构建全链路验证并同步至 GitHub

@@ -2,6 +2,7 @@ torch>=2.2.0
 torchvision>=0.17.0
 numpy>=1.26.0
 scipy>=1.11.0
+scikit-image>=0.24.0
 opencv-python>=4.9.0
 Pillow>=10.0.0
 transformers>=4.44.0
@@ -9,8 +10,11 @@ huggingface-hub>=0.24.0
 diffusers>=0.30.0
 accelerate>=0.33.0
 safetensors>=0.4.3
+addict>=2.4.0
 spandrel>=0.4.0
 simple-lama-inpainting>=0.1.2
 fastapi>=0.115.0
 uvicorn>=0.30.0
 python-multipart>=0.0.9
+# Note: for DA3MONO-Large backbone, install without overwriting torch/numpy:
+#   pip install --no-deps git+https://github.com/ByteDance-Seed/Depth-Anything-3.git

@@ -34,7 +34,12 @@ import numpy as np
 
 from ..config import PipelineConfig
 from .clpd_semantic import (
+    ID_BUILDING,
+    ID_BRIDGE,
+    ID_MOUNTAIN,
     ID_RIVER,
+    ID_ROCK,
+    ID_TREES,
     apply_clpd_arch_prominence,
     apply_clpd_sky_water,
     apply_clpd_tree_root_anchor,
@@ -85,15 +90,15 @@ MODIFIER_SPECS: List[Dict[str, Any]] = [
         "id": "tm_void_prior",
         "name": "留白云雾压远 (VoidPrior)",
         "source": "队友融合",
-        "description": "队友 guhua-stereo-viewer 平坦区留白/云雾置信度门控压远",
-        "defaultEnabled": True,
+        "description": "队友 guhua-stereo-viewer 平坦区留白/云雾置信度门控压远（消融可选）",
+        "defaultEnabled": False,
     },
     {
         "id": "tm_contact_order",
         "name": "SLIC 触地点定序",
         "source": "队友融合",
-        "description": "队友 guhua-stereo-viewer SLIC 区域分割 + 98% 分位触地行单调定序",
-        "defaultEnabled": True,
+        "description": "队友 guhua-stereo-viewer SLIC 区域分割 + 98% 分位触地行单调定序（消融可选）",
+        "defaultEnabled": False,
     },
     {
         "id": "tm_ink_prior",
@@ -107,15 +112,13 @@ MODIFIER_SPECS: List[Dict[str, Any]] = [
 
 PRESET_RECIPES: Dict[str, Dict[str, Any]] = {
     "optimal_fusion": {
-        "name": "🌟 v5 融合最优配置（推荐）",
-        "description": "DAV2-Large + CLPD 语义三件套 + 队友留白/触地点定序",
+        "name": "🌟 v7 融合最优配置（推荐）",
+        "description": "Marigold v1.1 + DA3MONO-Large (-log) 双模型融合 + 故宫 CLPD 语义三件套",
         "weights": {"m1_vit": 1.0},
         "modifiers": [
             "clpd_sky_water",
             "clpd_tree_anchor",
             "clpd_arch_boost",
-            "tm_void_prior",
-            "tm_contact_order",
         ],
     },
     "teammate_classic": {
@@ -221,13 +224,16 @@ def compose_depth_pipeline(
     depth, used_weights = fuse_base_depths(base_depths, w_dict, rgb)
     step_logs: List[Dict[str, Any]] = []
 
-    # Prepare CLPD water mask for VoidPrior synergy if both are enabled
+    # Prepare CLPD water & solid-terrain protection masks for VoidPrior synergy
     clpd_water_mask = None
-    if sem_map is not None and "clpd_sky_water" in mods:
+    clpd_solid_mask = None
+    if sem_map is not None:
         sm = sem_map if sem_map.shape[:2] == depth.shape[:2] else cv2.resize(
             sem_map, (depth.shape[1], depth.shape[0]), interpolation=cv2.INTER_NEAREST
         )
-        clpd_water_mask = (sm == ID_RIVER).astype(np.float32)
+        if "clpd_sky_water" in mods:
+            clpd_water_mask = (sm == ID_RIVER).astype(np.float32)
+        clpd_solid_mask = np.isin(sm, [ID_MOUNTAIN, ID_TREES, ID_BUILDING, ID_BRIDGE, ID_ROCK]).astype(np.float32)
 
     # Canonical execution order so toggling checkboxes always composes stably & predictably
     canonical_order = [
@@ -275,6 +281,7 @@ def compose_depth_pipeline(
                 rgb,
                 void_strength=float(p.get("void_strength", 0.72)),
                 clpd_water_mask=clpd_water_mask,
+                clpd_solid_mask=clpd_solid_mask,
             )
         elif mod_id == "tm_ink_prior":
             depth, meta = apply_teammate_ink_prior(
@@ -284,12 +291,19 @@ def compose_depth_pipeline(
                 framing=str(p.get("framing", "gaoyuan")),
             )
         elif mod_id == "tm_contact_order":
+            sky_prot = None
+            if sem_map is not None:
+                sm_c = sem_map if sem_map.shape[:2] == depth.shape[:2] else cv2.resize(
+                    sem_map, (depth.shape[1], depth.shape[0]), interpolation=cv2.INTER_NEAREST
+                )
+                sky_prot = (sm_c == 10) | (sm_c == 4)
             depth, meta = apply_teammate_contact_order(
                 depth,
                 rgb,
                 region_labels=slic_labels,
                 beta=float(p.get("contact_beta", 0.40)),
                 blend_strength=float(p.get("contact_blend", 0.32)),
+                sky_lock_mask=sky_prot,
             )
         elif mod_id == "sanyuan_guided":
             cfg_tmp = PipelineConfig(

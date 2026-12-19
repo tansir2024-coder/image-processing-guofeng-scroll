@@ -37,6 +37,7 @@ import torch
 from .config import PipelineConfig
 from .depth_methods.clpd_semantic import ID_RIVER
 from .depth_methods.common import guided_filter, normalize_robust
+from .depth_methods.method_da3 import infer_da3_single, load_da3_model
 from .depth_methods.method_vit import _infer_single as _vit_infer_single, _load_vit_model
 from .layering import DepthLayerSpec, _extrapolate_layer_depth
 
@@ -113,7 +114,14 @@ def estimate_and_stitch_per_layer_depths(
     # Half-thickness of each layer's local relief slot (leaves crisp inter-layer air gap!)
     slot_half = min(0.065, 0.36 / float(max(k - 1, 1)))
 
-    proc, model, model_name = _load_vit_model(config)
+    # Prefer DA3MONO-Large for crisp intra-layer mountain sculpting; fall back to DAV2-Large
+    da3_model, da3_name = load_da3_model(config)
+    if da3_model is not None:
+        proc, model, model_name = None, da3_model, da3_name
+        use_da3 = True
+    else:
+        proc, model, model_name = _load_vit_model(config)
+        use_da3 = False
     aligned_layer_depths: List[np.ndarray] = []
     stitched = np.full((h, w), 0.02, dtype=np.float32)
     slot_meta: List[Dict] = []
@@ -148,7 +156,10 @@ def estimate_and_stitch_per_layer_depths(
                 x0 = max(0, int(xs.min()) - pad)
                 x1 = min(w, int(xs.max()) + pad + 1)
 
-                local_raw = _vit_infer_single(iso_rgb[y0:y1, x0:x1], proc, model, config)
+                if use_da3:
+                    local_raw = infer_da3_single(iso_rgb[y0:y1, x0:x1], model, process_res=644)
+                else:
+                    local_raw = _vit_infer_single(iso_rgb[y0:y1, x0:x1], proc, model, config)
                 local_full = np.full((h, w), float(np.median(local_raw)), dtype=np.float32)
                 local_full[y0:y1, x0:x1] = local_raw
 
